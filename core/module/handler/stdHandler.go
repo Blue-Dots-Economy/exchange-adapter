@@ -620,7 +620,7 @@ func (h *stdHandler) initPlugins(ctx context.Context, mgr PluginManager, cfg *Pl
 	if h.manifestLoader, err = loadManifestLoader(ctx, mgr, h.cache, h.registry, cfg.ManifestLoader); err != nil {
 		return err
 	}
-	if h.payloadStore, err = loadPayloadStore(ctx, mgr, h.cache, "onix", cfg.PayloadStore, h.role); err != nil {
+	if h.payloadStore, err = loadPayloadStore(ctx, mgr, h.cache, payloadNamespace(cfg.PayloadStore), cfg.PayloadStore, h.role); err != nil {
 		return err
 	}
 	if h.signValidator, err = LoadPlugin(ctx, "SignValidator", cfg.SignValidator, mgr.SignValidator); err != nil {

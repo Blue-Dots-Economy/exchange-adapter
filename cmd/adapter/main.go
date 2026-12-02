@@ -41,6 +41,7 @@ type ApplicationPlugins struct {
 // Config struct holds all configurations.
 type Config struct {
 	AppName       string                `yaml:"appName"`
+	ServiceName   string                `yaml:"serviceName,omitempty"`
 	Log           log.Config            `yaml:"log"`
 	Plugins       ApplicationPlugins    `yaml:"plugins,omitempty"`
 	PluginManager *plugin.ManagerConfig `yaml:"pluginManager"`
@@ -194,6 +195,7 @@ func initCrawler(ctx context.Context, mgr *plugin.Manager, cfg ApplicationPlugin
 func newServer(ctx context.Context, mgr handler.PluginManager, cfg *Config) (http.Handler, error) {
 	mux := http.NewServeMux()
 
+	handler.SetServiceName(cfg.ServiceName)
 	if err := module.Register(ctx, cfg.Modules, mux, mgr); err != nil {
 		return nil, fmt.Errorf("failed to register modules: %w", err)
 	}

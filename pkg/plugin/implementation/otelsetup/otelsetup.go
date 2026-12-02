@@ -45,6 +45,9 @@ type Config struct {
 	Producer          string `yaml:"producer"`
 	ProducerType      string `yaml:"producerType"`
 	CacheTTL          int64  `yaml:"cacheTTL"`
+	// MetricNamePrefix, when set, replaces the onix_ and beckn_ metric name
+	// prefixes on export. Empty keeps the names as they are.
+	MetricNamePrefix string `yaml:"metricNamePrefix"`
 }
 
 // DefaultConfig returns sensible defaults for telemetry configuration.
@@ -129,7 +132,7 @@ func (Setup) New(ctx context.Context, cfg *Config) (*telemetry.Provider, error) 
 			return nil, fmt.Errorf("failed to create OTLP metric exporter: %w", err)
 		}
 		reader := metric.NewPeriodicReader(metricExporter, metric.WithInterval(time.Second*time.Duration(cfg.TimeInterval)))
-		meterProvider = metric.NewMeterProvider(metric.WithReader(reader), metric.WithResource(resMetric))
+		meterProvider = metric.NewMeterProvider(append([]metric.Option{metric.WithReader(reader), metric.WithResource(resMetric)}, meterProviderOptions(cfg.MetricNamePrefix)...)...)
 		otel.SetMeterProvider(meterProvider)
 		log.Infof(ctx, "OpenTelemetry metrics initialized for service=%s version=%s env=%s (OTLP endpoint=%s)",
 			cfg.ServiceName, cfg.ServiceVersion, cfg.Environment, cfg.OtlpEndpoint)
