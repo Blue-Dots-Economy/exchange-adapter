@@ -1,0 +1,29 @@
+# Blue Dots exchange adapter. Run with: --config config/exchange-adapter.yaml
+# Modules (sign, verify, receive) are added with R1.1.
+appName: "bluedots-exchange-adapter"
+serviceName: "bluedots-exchange-adapter"
+log:
+  level: info
+  destinations:
+    - type: stdout
+  contextKeys:
+    - transaction_id
+    - message_id
+    - subscriber_id
+    - module_id
+http:
+  port: 8081
+  timeout:
+    read: 30
+    write: 30
+    idle: 30
+pluginManager:
+  root: /app/plugins
+plugins:
+  otelsetup:
+    id: otelsetup
+    config:
+      serviceName: "bluedots-exchange-adapter"
+      metricNamePrefix: "exchange"
+# A module's payloadStore sets namespace: "exchange" in its config.
+modules: []
