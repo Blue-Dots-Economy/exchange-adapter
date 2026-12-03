@@ -1,0 +1,313 @@
+# Blue Dots exchange layer, local only. Exchange A is this Blue Dots
+# instance's exchange. Exchange B is a test peer, started only with
+# --profile exchange-peer, so A's signatures can be verified by another
+# exchange. Each exchange has its own front door (TLS), adapter and registry;
+# they share Vault (dev mode) and a local CA. Registries keep their data in the
+# Blue Dots Postgres and the adapters cache lookups in the Blue Dots Redis, so
+# this file runs only through signals-dpg/local-setup/docker-compose.exchange.yml.
+# Credentials below are local-only.
+#
+# Operator commands (handshake.py), run on demand:
+#   docker compose -f docker-compose.exchange.yml run --rm exchange-a-handshake <command>
+#   docker compose -f docker-compose.exchange.yml run --rm exchange-b-handshake <command>
+
+x-adapter: &adapter
+  image: ${EXCHANGE_ADAPTER_IMAGE:-exchange-adapter:dev}
+  build:
+    context: ../..
+    dockerfile: Dockerfile.adapter-with-plugins
+  restart: unless-stopped
+
+x-adapter-depends: &adapter-depends
+  exchange-keygen:
+    condition: service_completed_successfully
+  exchange-certs:
+    condition: service_completed_successfully
+  redis:
+    condition: service_healthy
+  exchange-stub-upstream:
+    condition: service_started
+
+x-registry: &registry
+  image: ghcr.io/sunbird-rc/sunbird-rc-core:v2.1.0
+  platform: linux/amd64
+  volumes:
+    - ./registry/schemas:/home/sunbirdrc/config/public/_schemas:ro
+  depends_on:
+    exchange-registry-dbinit:
+      condition: service_completed_successfully
+
+x-registry-env: &registry-env
+  connectionInfo_username: ${POSTGRES_USER:-postgres}
+  connectionInfo_password: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+  authentication_enabled: "false"
+  claims_enabled: "false"
+  signature_enabled: "false"
+  hard_delete_enabled: "true"
+  search_providerName: dev.sunbirdrc.registry.service.NativeSearchService
+  manager_type: DefinitionsManager
+  # Read at startup although the features using them are off.
+  elastic_search_password: unused
+  sunbird_keycloak_user_password: unused
+  sunbird_sso_publickey: unused
+  sunbird_sso_realm: unused
+  sunbird_sso_url: http://unused/auth
+
+x-edge: &edge
+  image: nginx:1.27-alpine
+  restart: unless-stopped
+
+x-handshake: &handshake
+  image: exchange-federation:dev
+  build:
+    context: ./federation
+  profiles: ["tools"]
+
+x-handshake-env: &handshake-env
+  HANDSHAKE_DESCRIPTOR_PATH: /.well-known/exchange
+  HANDSHAKE_OPERATING_PROFILE: BlueDots/v0.1,Beckn/v2
+  VAULT_ADDR: http://exchange-vault:8200
+  VAULT_PATH: secret/data/keys
+  VAULT_ROLE_ID: exchange-keygen
+  VAULT_SECRET_ID: exchange-keygen-local-secret
+  WELL_KNOWN_OUT: /srv/pub
+  SSL_CERT_FILE: /tls/ca/ca.crt
+  # Purge target: the stub, until signals-search has the endpoint (R1.3).
+  SIGNALS_SEARCH_URL: http://exchange-stub-upstream:8080
+  # Where register and publish read the item schemas this exchange serves.
+  SIGNALS_API_URL: http://signals-api:2742
+
+services:
+  exchange-vault:
+    image: hashicorp/vault:2.2.2
+    container_name: exchange-vault
+    command: server -dev -dev-listen-address=0.0.0.0:8200
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: exchange-local-root
+      VAULT_ADDR: http://127.0.0.1:8200
+    cap_add: [IPC_LOCK]
+    ports:
+      - "${EXCHANGE_VAULT_PORT:-8200}:8200"
+    healthcheck:
+      test: ["CMD", "vault", "status"]
+      interval: 3s
+      retries: 20
+
+  exchange-vault-init:
+    image: hashicorp/vault:2.2.2
+    container_name: exchange-vault-init
+    entrypoint: ["sh", "/init.sh"]
+    environment:
+      VAULT_ADDR: http://exchange-vault:8200
+      VAULT_TOKEN: exchange-local-root
+      EXCHANGE_IDS: exchange-a.local exchange-b.local
+      ADAPTER_TOKEN_TTL: 5m
+      ADAPTER_TOKEN_MAX_TTL: 15m
+    volumes:
+      - ./vault/init.sh:/init.sh:ro
+    depends_on:
+      exchange-vault:
+        condition: service_healthy
+
+  exchange-keygen:
+    image: ${EXCHANGE_ADAPTER_IMAGE:-exchange-adapter:dev}
+    container_name: exchange-keygen
+    entrypoint:
+      - sh
+      - -c
+      - for id in exchange-a.local exchange-b.local; do EXCHANGE_ID=$$id ./exchange-keygen || exit 1; done
+    environment:
+      VAULT_ADDR: http://exchange-vault:8200
+      VAULT_PATH: secret/data/keys
+      VAULT_ROLE_ID: exchange-keygen
+      VAULT_SECRET_ID: exchange-keygen-local-secret
+    depends_on:
+      exchange-vault-init:
+        condition: service_completed_successfully
+
+  # A local CA and a certificate per exchange, with the copied network-certs.sh
+  # (see federation/SOURCE).
+  exchange-certs:
+    image: alpine:3.20
+    container_name: exchange-certs
+    entrypoint:
+      - sh
+      - -c
+      - apk add --no-cache bash openssl >/dev/null && for id in exchange-a.local exchange-b.local; do mkdir -p /tls/$$id && cd /tls/$$id && OAN_CA_DIR=/tls/ca bash /network-certs.sh $$id || exit 1; done
+    volumes:
+      - ./federation/network-certs.sh:/network-certs.sh:ro
+      - exchange-tls:/tls
+
+  # Creates the registries' databases in the Blue Dots Postgres when absent.
+  exchange-registry-dbinit:
+    image: postgres:17-alpine
+    container_name: exchange-registry-dbinit
+    entrypoint:
+      - sh
+      - -c
+      - for db in registry registry_b; do psql -tAc "SELECT 1 FROM pg_database WHERE datname = '$$db'" | grep -q 1 || psql -c "CREATE DATABASE $$db" || exit 1; done
+    environment:
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_USER:-postgres}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      PGDATABASE: ${POSTGRES_DB:-postgresdb}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  exchange-registry:
+    <<: *registry
+    container_name: exchange-registry
+    environment:
+      <<: *registry-env
+      connectionInfo_uri: jdbc:postgresql://postgres:5432/registry
+    ports:
+      - "${EXCHANGE_REGISTRY_PORT:-8094}:8081"
+
+  exchange-b-registry:
+    <<: *registry
+    profiles: ["exchange-peer"]
+    container_name: exchange-b-registry
+    environment:
+      <<: *registry-env
+      connectionInfo_uri: jdbc:postgresql://postgres:5432/registry_b
+    ports:
+      - "${EXCHANGE_B_REGISTRY_PORT:-8095}:8081"
+
+  exchange-stub-upstream:
+    image: nginx:1.27-alpine
+    container_name: exchange-stub-upstream
+    volumes:
+      - ./stub/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
+  exchange-a-adapter:
+    <<: *adapter
+    container_name: exchange-a-adapter
+    environment:
+      CONFIG_FILE: /app/config/exchange-a.yaml
+      VAULT_ROLE_ID: exchange-a-adapter
+      VAULT_SECRET_ID: exchange-a-adapter-local-secret
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+      SSL_CERT_FILE: /tls/ca/ca.crt
+    volumes:
+      - ./config:/app/config:ro
+      - exchange-tls:/tls:ro
+    depends_on:
+      <<: *adapter-depends
+      exchange-registry:
+        condition: service_started
+    ports:
+      - "${EXCHANGE_A_PORT:-8092}:8081"
+
+  # Test peer: docker compose ... --profile exchange-peer up -d
+  exchange-b-adapter:
+    <<: *adapter
+    profiles: ["exchange-peer"]
+    container_name: exchange-b-adapter
+    environment:
+      CONFIG_FILE: /app/config/exchange-b.yaml
+      VAULT_ROLE_ID: exchange-b-adapter
+      VAULT_SECRET_ID: exchange-b-adapter-local-secret
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+      SSL_CERT_FILE: /tls/ca/ca.crt
+    volumes:
+      - ./config:/app/config:ro
+      - exchange-tls:/tls:ro
+    depends_on:
+      <<: *adapter-depends
+      exchange-b-registry:
+        condition: service_started
+    ports:
+      - "${EXCHANGE_B_PORT:-8093}:8081"
+
+  # Front doors: the published documents and /discover, over TLS, on the
+  # exchange id. Other exchanges reach them by that name (network alias).
+  exchange-a-edge:
+    <<: *edge
+    container_name: exchange-a-edge
+    environment:
+      EXCHANGE_ID: exchange-a.local
+      DESCRIPTOR_PATH: /.well-known/exchange
+      DESCRIPTOR_FILE: exchange
+      ADAPTER_UPSTREAM: exchange-a-adapter:8081
+      TLS_DIR: /tls/exchange-a.local/tls
+    volumes:
+      - ./edge/server.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./edge/headers.inc:/etc/nginx/federation/headers.inc:ro
+      - exchange-tls:/tls:ro
+      - exchange-a-well-known:/srv/pub:ro
+      - ./mappings/exchange-a.local:/srv/mappings:ro
+    networks:
+      default:
+        aliases: [exchange-a.local]
+    ports:
+      - "${EXCHANGE_A_EDGE_PORT:-8443}:443"
+    depends_on:
+      exchange-certs:
+        condition: service_completed_successfully
+      exchange-a-adapter:
+        condition: service_started
+
+  exchange-b-edge:
+    <<: *edge
+    profiles: ["exchange-peer"]
+    container_name: exchange-b-edge
+    environment:
+      EXCHANGE_ID: exchange-b.local
+      DESCRIPTOR_PATH: /.well-known/exchange
+      DESCRIPTOR_FILE: exchange
+      ADAPTER_UPSTREAM: exchange-b-adapter:8081
+      TLS_DIR: /tls/exchange-b.local/tls
+    volumes:
+      - ./edge/server.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./edge/headers.inc:/etc/nginx/federation/headers.inc:ro
+      - exchange-tls:/tls:ro
+      - exchange-b-well-known:/srv/pub:ro
+      - ./mappings/exchange-b.local:/srv/mappings:ro
+    networks:
+      default:
+        aliases: [exchange-b.local]
+    ports:
+      - "${EXCHANGE_B_EDGE_PORT:-8444}:443"
+    depends_on:
+      exchange-certs:
+        condition: service_completed_successfully
+      exchange-b-adapter:
+        condition: service_started
+
+  # handshake.py for exchange A and for exchange B.
+  exchange-a-handshake:
+    <<: *handshake
+    container_name: exchange-a-handshake
+    environment:
+      <<: *handshake-env
+      EXCHANGE_ID: exchange-a.local
+      HANDSHAKE_NETWORK_ID: exchange-a.local
+      EXCHANGE_NAME: Exchange A
+      REGISTRY_URL: http://exchange-registry:8081
+      HANDSHAKE_LOG: /var/log/exchange/handshake-a.log
+    volumes:
+      - exchange-tls:/tls:ro
+      - exchange-a-well-known:/srv/pub
+      - exchange-handshake-log:/var/log/exchange
+
+  exchange-b-handshake:
+    <<: *handshake
+    container_name: exchange-b-handshake
+    environment:
+      <<: *handshake-env
+      EXCHANGE_ID: exchange-b.local
+      HANDSHAKE_NETWORK_ID: exchange-b.local
+      EXCHANGE_NAME: Exchange B
+      REGISTRY_URL: http://exchange-b-registry:8081
+      HANDSHAKE_LOG: /var/log/exchange/handshake-b.log
+    volumes:
+      - exchange-tls:/tls:ro
+      - exchange-b-well-known:/srv/pub
+      - exchange-handshake-log:/var/log/exchange
+
+volumes:
+  exchange-tls:
+  exchange-a-well-known:
+  exchange-b-well-known:
+  exchange-handshake-log:

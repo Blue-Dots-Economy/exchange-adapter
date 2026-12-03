@@ -1,0 +1,8 @@
+# Exchange A sends discover to exchange B's front door.
+routingRules:
+  - version: "2.0.0"
+    targetType: "url"
+    target:
+      url: "https://exchange-b.local"
+    endpoints:
+      - discover

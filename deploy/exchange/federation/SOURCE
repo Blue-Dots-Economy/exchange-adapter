@@ -1,0 +1,37 @@
+Files copied from OpenAgriNet/helmcharts at commit 0772b02d (2026-11-02).
+
+  deploy/exchange/federation/handshake.py       quick-start/bin/oanfed.py
+  deploy/exchange/federation/test_handshake.py  quick-start/bin/test_oanfed.py
+  deploy/exchange/federation/network-certs.sh   quick-start/bin/network-certs.sh
+  deploy/exchange/edge/headers.inc              quick-start/config/reverse-proxy/federation/headers.inc
+  deploy/exchange/edge/server.conf.template     quick-start/config/reverse-proxy/federation/server.conf.template
+  deploy/exchange/registry/schemas/*.json       quick-start/config/registry/schemas/*.json
+
+Changes, and only these:
+
+  handshake.py
+    - Docstring names the tool handshake and points here.
+    - WELL_KNOWN_DESCRIPTOR comes from HANDSHAKE_DESCRIPTOR_PATH (default
+      /.well-known/openagrinet); publish names the file after it.
+    - The program name in help and errors is the file's own (PROGRAM).
+    - --operating-profile defaults to HANDSHAKE_OPERATING_PROFILE when set.
+    - open_registry() reads HANDSHAKE_NETWORK_ID before BECKN_NETWORK_ID.
+    - main() lets bluedots.py add and adjust commands, when it is present.
+  test_handshake.py
+    - Imports handshake instead of oanfed.
+  server.conf.template
+    - Only the descriptor, jwks.json, schema-packs.json and /discover are
+      served; /discover goes to the adapter's receiver. OAN's /network,
+      /provider and action routes are removed: an exchange has neither module.
+    - The descriptor location comes from ${DESCRIPTOR_PATH}.
+    - /schemas/ and /mappings/ are served as files.
+  Participant.json
+    - FederationSource has schemaMappings, items of a new SchemaMapping
+      definition: how a peer's pack is stored here.
+  SchemaRegistry.json
+    - capabilityCode accepts any namespace:Name, not only openagrinet:Name.
+    - schemaUrl accepts any https URL ending attributes.yaml, not only
+      OpenAgriNet's network-specs.
+
+Unchanged: network-certs.sh, headers.inc, ProviderSchema.json,
+SenderPreference.json.

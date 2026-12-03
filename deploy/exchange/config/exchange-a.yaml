@@ -1,0 +1,98 @@
+# Local exchange A (exchange-a.local). Generated alongside exchange-b.yaml; keep the two in step.
+appName: "bluedots-exchange-adapter"
+serviceName: "bluedots-exchange-adapter"
+log:
+  level: info
+  destinations:
+    - type: stdout
+  contextKeys:
+    - transaction_id
+    - message_id
+    - subscriber_id
+    - module_id
+http:
+  port: 8081
+  timeout:
+    read: 30
+    write: 30
+    idle: 30
+pluginManager:
+  root: /app/plugins
+  becknConstants:
+    disableRemoteRefresh: true
+plugins:
+  otelsetup:
+    id: otelsetup
+    config:
+      serviceName: "bluedots-exchange-adapter"
+      metricNamePrefix: "exchange"
+modules:
+  # Accepts signed calls from other exchanges.
+  - name: exchangeReceiver
+    path: /exchange/v1/receiver/
+    handler:
+      type: std
+      role: bpp
+      subscriberId: exchange-a.local
+      plugins:
+        registry: &registry
+          id: sunbirdRegistry
+          config:
+            url: http://exchange-registry:8081/api/v1
+            cacheTTL: 60s
+        keyManager: &keyManager
+          id: keymanager
+          config:
+            vaultAddr: http://exchange-vault:8200
+            kvVersion: v2
+            vaultPath: secret/data/keys
+        cache: &cache
+          id: cache
+          config:
+            addr: redis:6379
+        signValidator: &signValidator
+          id: signvalidator
+          config:
+            clockSkewToleranceSeconds: "5"
+        signer: &signer
+          id: signer
+        router:
+          id: router
+          config:
+            routingConfig: /app/config/routing/exchange-a-receiver.yaml
+        middleware:
+          - id: reqpreprocessor
+            config:
+              contextKeys: transaction_id,message_id
+              role: bpp
+      steps:
+        - validateSign
+        - checkCrossNetworkRequester
+        - addRoute
+        - signAck
+  # Signs and sends a call to another exchange. Internal only.
+  - name: exchangeCaller
+    path: /exchange/v1/caller/
+    handler:
+      type: std
+      role: bap
+      subscriberId: exchange-a.local
+      plugins:
+        registry: *registry
+        keyManager: *keyManager
+        cache: *cache
+        signValidator: *signValidator
+        signer: *signer
+        router:
+          id: router
+          config:
+            routingConfig: /app/config/routing/exchange-a-caller.yaml
+        middleware:
+          - id: reqpreprocessor
+            config:
+              contextKeys: transaction_id,message_id
+              role: bap
+      steps:
+        - addRoute
+        - sign
+        - validateAckSign

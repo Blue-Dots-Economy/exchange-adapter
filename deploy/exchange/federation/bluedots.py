@@ -1,0 +1,425 @@
+"""Blue Dots commands for handshake.py.
+
+handshake.py (OpenAgriNet's oanfed.py) calls extend() with its command list.
+This adds what a Blue Dots exchange needs beside OAN's commands:
+
+    register   our own registry entry, from the keyset in Vault
+    remove     delete a peer's entry, then purge its records in signals-search
+    list       the peers in our registry
+
+and changes four of OAN's:
+
+    publish    signs with the key from Vault; network id, registry, output and
+               revision come from the environment; writes this exchange's item
+               schemas, read from signals, under schemas/
+    admit      --map records, for a source, how a peer's pack is stored here
+    suspend    withdrawing the source direction also purges the peer's records
+    every one  appends a line to the handshake log
+
+Environment:
+
+    EXCHANGE_ID               this exchange's id (also read by handshake.py)
+    REGISTRY_URL              this exchange's registry
+    EXCHANGE_NAME             name in our registry entry (default: EXCHANGE_ID)
+    EXCHANGE_BASE_URL         address in our registry entry (default: https://EXCHANGE_ID)
+    SIGNALS_API_URL           signals API the item schemas are read from
+    VAULT_ADDR, VAULT_PATH    where the keyset is (VAULT_PATH default secret/data/keys)
+    VAULT_ROLE_ID, VAULT_SECRET_ID   AppRole allowed to read it
+    WELL_KNOWN_OUT            directory .well-known/ is written into
+    SIGNALS_SEARCH_URL        signals-search base URL for the purge
+    SIGNALS_SEARCH_API_KEY    sent as x-api-key, when set
+    HANDSHAKE_LOG             log file (default /var/log/exchange/handshake.log)
+"""
+
+import importlib, json, os, pathlib, re, sys, tempfile, urllib.error, urllib.request
+from datetime import datetime, timezone
+
+# handshake.py, as the module that is running: it passes itself to extend(),
+# so an error raised here is the class its main() catches.
+h = None
+
+LOG_PATH = os.environ.get("HANDSHAKE_LOG", "/var/log/exchange/handshake.log")
+
+
+def env(name, default=None):
+    value = os.environ.get(name, default)
+    if value in (None, ""):
+        raise h.FederationError(f"{name} is not set")
+    return value
+
+
+def exchange_id():
+    return os.environ.get("EXCHANGE_ID") or env("HANDSHAKE_NETWORK_ID")
+
+
+def now_utc():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# --- Vault ----------------------------------------------------------------
+
+def _http_json(method, url, body=None, headers=None, timeout=15):
+    request = urllib.request.Request(
+        url, method=method, data=None if body is None else json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", **(headers or {})})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+            return response.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as err:
+        return err.code, None
+    except Exception as err:
+        raise h.FederationError(f"{method} {url}: {err}") from err
+
+
+def vault_keyset(network_id):
+    """This exchange's keyset from Vault, read with its AppRole."""
+    addr = env("VAULT_ADDR").rstrip("/")
+    status, login = _http_json("POST", f"{addr}/v1/auth/approle/login",
+                               {"role_id": env("VAULT_ROLE_ID"), "secret_id": env("VAULT_SECRET_ID")})
+    if status != 200:
+        raise h.FederationError(f"Vault AppRole login returned {status}")
+    token = login["auth"]["client_token"]
+    path = os.environ.get("VAULT_PATH", "secret/data/keys").strip("/")
+    status, secret = _http_json("GET", f"{addr}/v1/{path}/{network_id}", headers={"X-Vault-Token": token})
+    if status != 200:
+        raise h.FederationError(f"no keyset for {network_id} in Vault at {path} ({status}); "
+                                f"run exchange-keygen first")
+    data = secret["data"]["data"]
+    if not h.RECORD_ID.fullmatch(data.get("uniqueKeyID", "")):
+        raise h.FederationError(f"Vault key id {data.get('uniqueKeyID')!r} is not a registry "
+                                f"record id (1-<uuid>); regenerate the keyset")
+    return data
+
+
+# --- item schemas -----------------------------------------------------------
+
+# A network, domain or item type as a URL path and a directory name.
+SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def signals_schemas():
+    """The item schemas signals serves: [{network, domain, item_type, schema}]."""
+    url = env("SIGNALS_API_URL").rstrip("/") + "/api/v1/network/schemas"
+    status, body = _http_json("GET", url)
+    if status != 200 or not isinstance(body, list):
+        raise h.FederationError(f"GET {url} returned {status}")
+    schemas = []
+    for entry in body:
+        if not isinstance(entry, dict) or entry.get("kind") != "domain_item_schema":
+            continue
+        names = [entry.get(k) for k in ("network", "domain", "item_type")]
+        if not all(isinstance(n, str) and SEGMENT.fullmatch(n) for n in names):
+            raise h.FederationError(f"signals names an item schema {'/'.join(map(str, names))!r} "
+                                    f"that cannot be a URL path")
+        if not isinstance(entry.get("schema"), dict):
+            raise h.FederationError(f"signals item schema {'/'.join(names)} has no schema")
+        schemas.append({"network": names[0], "domain": names[1], "item_type": names[2],
+                        "schema": entry["schema"]})
+    if not schemas:
+        raise h.FederationError(f"signals serves no item schemas at {url}")
+    return sorted(schemas, key=lambda s: (s["network"], s["domain"], s["item_type"]))
+
+
+def schema_base(network_id, schema):
+    return f"https://{network_id}/schemas/{schema['network']}/{schema['domain']}/{schema['item_type']}/"
+
+
+def pack_url(network_id, schema):
+    return schema_base(network_id, schema) + "attributes.yaml"
+
+
+def schema_row(network_id, schema):
+    """The SchemaRegistry row for one item schema: profile_1.0 is version v1.0."""
+    item_type = schema["item_type"]
+    name, _, version = item_type.rpartition("_")
+    if not name or not re.fullmatch(r"[0-9]+\.[0-9]+", version):
+        raise h.FederationError(f"item type {item_type!r} does not end in a version like _1.0")
+    return {"capabilityCode": f"bluedots:{schema['network']}.{schema['domain']}.{item_type}",
+            "name": item_type, "version": f"v{version}", "schemaUrl": pack_url(network_id, schema)}
+
+
+def write_schemas(out, network_id, schemas):
+    """Each item schema as attributes.yaml (JSON is YAML) beside its context.jsonld."""
+    for schema in schemas:
+        directory = pathlib.Path(out) / "schemas" / schema["network"] / schema["domain"] / schema["item_type"]
+        directory.mkdir(parents=True, exist_ok=True)
+        h.write_atomically(directory / "attributes.yaml", schema["schema"])
+        h.write_atomically(directory / "context.jsonld",
+                           {"@context": {"@version": 1.1, "@vocab": schema_base(network_id, schema)}})
+        print(f"  schema {pack_url(network_id, schema)}")
+
+
+# --- the handshake log ----------------------------------------------------
+
+def status_of(registry, network_id):
+    try:
+        entry = registry.participant(network_id)
+    except h.FederationError:
+        return None
+    return entry.get("status") if entry else "absent"
+
+
+def logged(command, run):
+    """Wrap a command so every run appends one JSON line to the log and stdout."""
+    def wrapped(args):
+        peer = getattr(args, "network_id", None) if command not in ("publish", "register", "list") else None
+        registry = None
+        before = after = None
+        if peer and command in ("admit", "suspend", "remove"):
+            registry = h.open_registry()
+            before = status_of(registry, peer)
+        line = {"time": now_utc(), "command": command, "exchangeId": peer or exchange_id(),
+                "direction": getattr(args, "direction", None)}
+        try:
+            code = run(args)
+            line["result"] = "ok" if not code else f"exit {code}"
+            return code
+        except h.FederationError as err:
+            line["result"] = "error"
+            line["error"] = str(err)
+            raise
+        finally:
+            if registry is not None:
+                after = status_of(registry, peer)
+                line["statusBefore"], line["statusAfter"] = before, after
+            write_log(line)
+    return wrapped
+
+
+def write_log(line):
+    text = json.dumps({k: v for k, v in line.items() if v is not None})
+    print(text)
+    try:
+        path = pathlib.Path(LOG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as f:
+            f.write(text + "\n")
+    except OSError as err:
+        print(f"handshake: could not write {LOG_PATH}: {err}", file=sys.stderr)
+
+
+# --- signals-search purge -------------------------------------------------
+
+def purge(network_id):
+    """Delete the records copied from this exchange. The registry change already
+    happened, so a failure says to re-run rather than undoing it."""
+    base = env("SIGNALS_SEARCH_URL").rstrip("/")
+    headers = {}
+    if os.environ.get("SIGNALS_SEARCH_API_KEY"):
+        headers["x-api-key"] = os.environ["SIGNALS_SEARCH_API_KEY"]
+    status, _ = _http_json("DELETE", f"{base}/v1/exchanges/{network_id}/records", headers=headers)
+    if not 200 <= status < 300:
+        raise h.FederationError(
+            f"purge of {network_id} in signals-search returned {status}; the registry change "
+            f"is already made, so re-run the purge with `remove` or `suspend` again")
+    print(f"purged {network_id}'s records in signals-search")
+
+
+# --- commands -------------------------------------------------------------
+
+def cmd_register(args):
+    """Create our own entry from the Vault keyset, and the schema packs we publish.
+    Create only: an entry that exists is checked, never rewritten."""
+    network_id = exchange_id()
+    registry = h.Registry(env("REGISTRY_URL"), network_id)
+    keyset = vault_keyset(network_id)
+    kid = keyset["uniqueKeyID"]
+    public = keyset["signingPublicKey"]
+
+    held = registry.participant(network_id)
+    if held is None:
+        registry.create({
+            "participantId": network_id,
+            "name": os.environ.get("EXCHANGE_NAME") or network_id,
+            "type": "node", "status": "active", "role": ["network"],
+            "baseUrl": os.environ.get("EXCHANGE_BASE_URL") or f"https://{network_id}",
+            # Sunbird keeps a supplied osid only without its "1-" prefix, and only on
+            # create; it prepends its own. So the key lands under kid exactly.
+            "keys": [{"osid": kid.removeprefix("1-"), "alg": "ed25519", "key": public,
+                      "status": "active", "validFrom": now_utc()}],
+        })
+        print(f"registered {network_id}")
+    else:
+        print(f"{network_id} is already registered")
+    h.stored_as_written(registry, network_id, kid, public)
+    print(f"  signing key id {kid}")
+
+    for row in [schema_row(network_id, s) for s in signals_schemas()]:
+        if registry._search("SchemaRegistry", {"capabilityCode": {"eq": row["capabilityCode"]}}):
+            print(f"  {row['capabilityCode']}: already present")
+            continue
+        registry._write("POST", "SchemaRegistry", {**row, "status": "active"})
+        print(f"  {row['capabilityCode']}: {row['schemaUrl']}")
+    return 0
+
+
+def cmd_publish(args):
+    """OAN's publish, signing with the key from Vault. The key is written to a
+    private file in memory only for as long as publish runs."""
+    network_id = args.network_id or exchange_id()
+    args.network_id = network_id
+    args.registry_url = args.registry_url or env("REGISTRY_URL")
+    args.out = args.out or env("WELL_KNOWN_OUT")
+    if args.revision is None:
+        descriptor = pathlib.Path(args.out) / ".well-known" / pathlib.PurePosixPath(h.WELL_KNOWN_DESCRIPTOR).name
+        args.revision = h.last_published_revision(descriptor) + 1
+    keyset = vault_keyset(network_id)
+    write_schemas(args.out, network_id, signals_schemas())
+    shm = "/dev/shm" if os.path.isdir("/dev/shm") else None
+    fd, path = tempfile.mkstemp(prefix="handshake-", suffix=".json", dir=shm)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"signingPrivate": keyset["signingPrivateKey"]}, f)
+        args.keys = path
+        return h.cmd_publish(args)
+    finally:
+        os.unlink(path)
+
+
+def parse_maps(args):
+    """--map entries as schemaMappings, checked against what can be agreed."""
+    maps = args.map or []
+    if not maps:
+        return []
+    if args.direction != "source":
+        raise h.FederationError("--map applies only to --direction source")
+    entries = []
+    for values in maps:
+        if len(values) not in (2, 3):
+            raise h.FederationError("--map takes <peer pack> <our pack> [<mapping url>]")
+        entry = {"schemaPack": values[0], "mapTo": values[1]}
+        if len(values) == 3:
+            if not h._is_https_url(values[2]):
+                raise h.FederationError(f"mapping {values[2]!r} is not an https URL")
+            entry["mapping"] = values[2]
+        entries.append(entry)
+    peers = [e["schemaPack"] for e in entries]
+    if len(set(peers)) != len(peers):
+        raise h.FederationError("--map names the same peer pack twice")
+
+    # The packs this run admits, resolved as admit resolves them.
+    _, _, published = h.fetcher_from(args).fetch(args.network_id)
+    packs = sorted({p.strip() for p in args.schema_packs.split(",") if p.strip()})
+    if packs == ["all"]:
+        packs = sorted(published)
+    ours = set(h.our_schema_packs(args.out))
+    for e in entries:
+        if e["schemaPack"] not in packs:
+            raise h.FederationError(f"--map {e['schemaPack']}: not among the packs admitted")
+        if e["mapTo"] not in ours:
+            raise h.FederationError(f"--map {e['mapTo']}: this exchange does not publish it")
+    return entries
+
+
+def save_maps(network_id, entries):
+    """Store the source agreement's schemaMappings: new entries replace those
+    for the same pack, others are kept, and those for packs no longer admitted
+    are dropped."""
+    registry = h.peer_registry(network_id)
+    entry = registry.participant(network_id)
+    roles = entry.get("federationRole") or {}
+    source = roles.get("source") or {}
+    held = source.get("schemaMappings") or []
+    packs = set(source.get("schemaPacks") or [])
+    kept = {m["schemaPack"]: m for m in held if m.get("schemaPack") in packs}
+    for m in entries:
+        kept[m["schemaPack"]] = m
+    mappings = [kept[p] for p in sorted(kept)]
+    if mappings == held:
+        return
+    registry.update({**entry, "federationRole": {**roles, "source": {**source, "schemaMappings": mappings}}})
+    for m in mappings:
+        print(f"  {m['schemaPack']} -> {m['mapTo']}" + (f" via {m['mapping']}" if "mapping" in m else ""))
+
+
+def cmd_admit(args):
+    """OAN's admit; for a source, also the schemaMappings named by --map."""
+    entries = parse_maps(args)
+    code = h.cmd_admit(args)
+    if args.direction == "source":
+        save_maps(args.network_id, entries)
+    return code
+
+
+def cmd_suspend(args):
+    """OAN's suspend; withdrawing source also purges what we copied from them."""
+    code = h.cmd_suspend(args)
+    if args.direction == "source":
+        purge(args.network_id)
+    return code
+
+
+def cmd_remove(args):
+    """Delete a peer's entry, then purge its records. Admitting it again later
+    starts from nothing."""
+    registry = h.peer_registry(args.network_id)
+    entry = registry.participant(args.network_id)
+    if entry is None:
+        raise h.FederationError(f"{args.network_id} is not in our registry")
+    status, _ = _http_json("DELETE", f"{registry.url}/api/v1/Participant/{entry['osid']}")
+    if status != 200:
+        raise h.FederationError(f"registry delete of {args.network_id} returned {status}")
+    if registry.participant(args.network_id) is not None:
+        raise h.FederationError(f"the registry still holds {args.network_id}")
+    print(f"removed {args.network_id}")
+    purge(args.network_id)
+    return 0
+
+
+def cmd_list(args):
+    """The peers in our registry, one line each."""
+    own = exchange_id()
+    registry = h.Registry(env("REGISTRY_URL"), own)
+    for entry in sorted(registry._search("Participant", {}), key=lambda e: e.get("participantId", "")):
+        if entry.get("participantId") == own:
+            continue
+        roles = entry.get("federationRole") or {}
+        directions = ",".join(d for d in h.DIRECTIONS if d in roles) or "-"
+        print(f"{entry['participantId']}\t{entry.get('status')}\t{directions}")
+    return 0
+
+
+# --- wiring ---------------------------------------------------------------
+
+def _optional(parser, *dests):
+    for action in parser._actions:
+        if action.dest in dests:
+            action.required = False
+            action.default = None
+
+
+def extend(commands, module=None):
+    """Add the Blue Dots commands to handshake.py's, and adjust OAN's."""
+    global h
+    h = module or importlib.import_module("handshake")
+    choices = commands.choices
+
+    publish = choices["publish"]
+    _optional(publish, "network_id", "registry_url", "revision", "out", "keys")
+    publish.set_defaults(run=logged("publish", cmd_publish))
+
+    out = os.environ.get("WELL_KNOWN_OUT")
+    for name in ("verify", "refresh"):
+        choices[name].set_defaults(run=logged(name, choices[name].get_default("run")))
+
+    admit = choices["admit"]
+    if out:
+        admit.set_defaults(out=out)
+    admit.add_argument("--map", action="append", nargs="+", metavar="URL",
+                       help="source only, repeatable: <peer pack> <our pack> [<mapping url>]; "
+                            "how the peer's records are stored here")
+    admit.set_defaults(run=logged("admit", cmd_admit))
+
+    choices["suspend"].set_defaults(run=logged("suspend", cmd_suspend))
+
+    register = commands.add_parser("register", help="create our own entry from the Vault keyset")
+    register.set_defaults(run=logged("register", cmd_register))
+
+    remove = commands.add_parser("remove", help="delete a peer's entry and purge its records")
+    remove.add_argument("--network-id", required=True, help="the peer, by its domain")
+    remove.set_defaults(run=logged("remove", cmd_remove))
+
+    list_cmd = commands.add_parser("list", help="the peers in our registry")
+    list_cmd.set_defaults(run=cmd_list)

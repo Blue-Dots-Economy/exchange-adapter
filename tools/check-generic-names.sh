@@ -9,7 +9,7 @@
 set -eu
 
 cfg=config/exchange-adapter.yaml
-names='beckn|onix|(^|[^a-z])oan([^a-z]|$)'
+names='beckn|onix|openagrinet|(^|[^a-z])oan([^a-z]|$)'
 status=0
 
 fail() {
@@ -19,10 +19,16 @@ fail() {
 
 [ -f "$cfg" ] || { echo "check-names: $cfg not found" >&2; exit 1; }
 
-# No upstream name in the exchange's config or deploy files.
+# No upstream name in the exchange's config or deploy files. Skipped: the
+# files copied from OpenAgriNet (deploy/exchange/federation, the registry
+# schemas; see federation/SOURCE), whose internal names stay as copied.
+# Allowed: Go import paths (the module path is upstream's), names the copied
+# tools and the adapter read (becknConstants, OAN_CA_DIR), and the Beckn v2
+# message format named in the operating profile.
+allowed='becknConstants:|"github\.com/beckn-one/beckn-onix/|OAN_CA_DIR=|HANDSHAKE_OPERATING_PROFILE: BlueDots/v[0-9.]+,Beckn/v2$'
 for path in config/exchange-*.yaml deploy/exchange; do
 	[ -e "$path" ] || continue
-	if grep -rnIiE "$names" "$path"; then
+	if grep -rnIiE --exclude-dir=federation --exclude-dir=schemas "$names" "$path" | grep -vE "$allowed"; then
 		fail "upstream name in $path"
 	fi
 done
