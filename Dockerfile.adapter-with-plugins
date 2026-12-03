@@ -4,6 +4,7 @@ WORKDIR /workspace/app
 
 # Specifically copy only the necessary files and directories
 COPY cmd/adapter/ ./cmd/adapter/
+COPY cmd/exchange-keygen/ ./cmd/exchange-keygen/
 COPY core/ ./core/
 COPY pkg/ ./pkg/
 COPY install/build-plugins.sh ./install/build-plugins.sh
@@ -20,6 +21,7 @@ ARG BUILD_DATE=unknown
 
 # Build main server
 RUN go build -ldflags "-X github.com/beckn-one/beckn-onix/pkg/version.Version=${ONIX_VERSION} -X github.com/beckn-one/beckn-onix/pkg/version.GitCommit=${GIT_COMMIT} -X github.com/beckn-one/beckn-onix/pkg/version.GitTreeState=${GIT_TREE_STATE} -X github.com/beckn-one/beckn-onix/pkg/version.BuildDate=${BUILD_DATE}" -o server cmd/adapter/main.go
+RUN go build -o exchange-keygen ./cmd/exchange-keygen
 
 # Make the build script executable and run it to build plugins. The version
 # ARGs are passed through as environment variables so the otelsetup plugin
@@ -45,6 +47,7 @@ WORKDIR /app
 
 # Copy binary and plugins built with same Go version
 COPY --from=builder /workspace/app/server .
+COPY --from=builder /workspace/app/exchange-keygen .
 COPY --from=builder /workspace/app/plugins ./plugins
 
 EXPOSE 8081

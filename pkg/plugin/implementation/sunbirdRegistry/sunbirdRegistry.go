@@ -540,7 +540,7 @@ func (c *Client) search(ctx context.Context, tracer trace.Tracer, participantID,
 	// soft-deleted record sharing the participantId.
 	for _, record := range records {
 		for _, k := range record.Keys {
-			if k.OSID != keyID {
+			if !k.matches(keyID) {
 				continue
 			}
 			if !k.isSigning() {

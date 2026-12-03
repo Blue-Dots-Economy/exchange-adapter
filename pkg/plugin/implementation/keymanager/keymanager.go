@@ -22,6 +22,9 @@ import (
 type Config struct {
 	VaultAddr string
 	KVVersion string
+	// VaultPath, when set, is the path keysets are stored under; a keyset's
+	// path is <VaultPath>/<keyID>. Empty keeps the built-in path.
+	VaultPath string
 }
 
 // KeyMgr provides methods for managing cryptographic keys using Vault.
@@ -114,6 +117,7 @@ func New(ctx context.Context, registryLookup definition.RegistryLookup, cfg *Con
 		VaultClient: vaultClient,
 		Registry:    registryLookup,
 		KvVersion:   cfg.KVVersion,
+		SecretPath:  cfg.VaultPath,
 	}
 
 	// Cleanup function to release KeyManager resources.
@@ -205,6 +209,9 @@ func (km *KeyMgr) GenerateKeyset() (*model.Keyset, error) {
 
 // getSecretPath constructs the Vault secret path for storing keys based on the KV version.
 func (km *KeyMgr) getSecretPath(keyID string) string {
+	if km.SecretPath != "" {
+		return km.SecretPath + "/" + keyID
+	}
 	if km.KvVersion == "v2" {
 		return fmt.Sprintf("secret/data/keys/%s", keyID)
 	}
@@ -260,6 +267,9 @@ func (km *KeyMgr) Keyset(ctx context.Context, keyID string) (*model.Keyset, erro
 	path := km.getSecretPath(keyID)
 
 	secret, err := km.VaultClient.Logical().Read(path)
+	if isPermissionDenied(err) && km.relogin(ctx) == nil {
+		secret, err = km.VaultClient.Logical().Read(path)
+	}
 	if err != nil || secret == nil {
 		return nil, fmt.Errorf("failed to read secret from Vault: %w", err)
 	}

@@ -19,6 +19,8 @@ http:
     idle: 30
 pluginManager:
   root: /app/plugins
+  becknConstants:
+    disableRemoteRefresh: true
 plugins:
   otelsetup:
     id: otelsetup

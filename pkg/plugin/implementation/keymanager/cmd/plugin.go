@@ -19,6 +19,7 @@ func (k *keyManagerProvider) New(ctx context.Context, registry definition.Regist
 	config := &keymanager.Config{
 		VaultAddr: cfg["vaultAddr"],
 		KVVersion: cfg["kvVersion"],
+		VaultPath: cfg["vaultPath"],
 	}
 	log.Debugf(ctx, "Keymanager config mapped: %+v", cfg)
 	km, cleanup, err := newKeyManagerFunc(ctx, registry, config)
