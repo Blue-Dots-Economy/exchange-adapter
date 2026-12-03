@@ -148,4 +148,29 @@ step "admit A on B again after remove: accepted"
 admit_both b $a
 check -run TestExpectation EXPECT=ACK WAIT_SECONDS=90
 
+# Only with signals-search running with exchange on (--profile search, see
+# LOCAL_SETUP.md §8.4) and A's handshake pointed at it.
+if [ -n "${EXCHANGE_A_SIGNALS_SEARCH_API_KEY:-}" ] && [ -n "${EXCHANGE_A_SIGNALS_SEARCH_URL:-}" ] &&
+	[ "$(docker inspect -f '{{.State.Running}}' signals-search-api 2>/dev/null)" = true ]; then
+	step "remove B on A: B's copies deleted from A's signals-search"
+	copies() {
+		docker exec signals-postgres psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgresdb}" -tAc \
+			"SELECT count(*) FROM exchange_items WHERE exchange_id = '$b'"
+	}
+	curl -sf -X POST "http://localhost:${SEARCH_API_PORT:-3100}/v1/publish" \
+		-H "x-api-key: $EXCHANGE_A_SIGNALS_SEARCH_API_KEY" -H 'content-type: application/json' -d '{
+		"sourceExchangeId": "'"$b"'", "syncRunId": "5b0d0000-0000-4000-8000-000000000013", "ttlSeconds": 3600,
+		"scope": {"item_network": "blue_dot", "item_domain": "provider", "item_type": "job_posting_1.0"},
+		"records": [{"item_network": "blue_dot", "item_domain": "provider", "item_type": "job_posting_1.0",
+			"item_id": "b1300000-0000-4000-8000-000000000001", "item_state": {}, "item_locations": [],
+			"item_instance_url": "https://'"$b"'/items/1", "item_schema_url": "https://'"$b"'/schemas/job_posting_1.0",
+			"created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z", "lifecycle_status": "live"}]
+	}' >/dev/null
+	[ "$(copies)" -ge 1 ] || { echo "run.sh: publish did not store B's copy" >&2; exit 1; }
+	handshake a remove --network-id $b
+	[ "$(copies)" = 0 ] || { echo "run.sh: B's copies are still in signals-search after remove" >&2; exit 1; }
+	echo "B's copies deleted"
+	admit_both a $b
+fi
+
 step "all checks passed"

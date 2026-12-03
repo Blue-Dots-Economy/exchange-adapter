@@ -118,8 +118,18 @@ Admitting again replaces the entry for a pack named in `--map` and keeps the oth
 A pack without an entry is stored as is under the item type of the same name. The
 sync job (R1.4) applies the mapping; until then it is recorded only.
 
-The purge calls `DELETE /v1/exchanges/<id>/records` on signals-search. Until
-signals-search has the endpoint (R1.3), the stub upstream records the call.
+The purge calls `DELETE /v1/exchanges/<id>/records` on signals-search with the
+`exchange-adapter` service user's API key. B's purge always goes to the stub,
+since only one signals-search runs locally. A's purge goes to the stub unless
+both variables below are set when the command runs:
+
+| Variable | Value |
+|---|---|
+| `EXCHANGE_A_SIGNALS_SEARCH_URL` | `http://signals-search-api:3100` (signals-search started with `--profile search`) |
+| `EXCHANGE_A_SIGNALS_SEARCH_API_KEY` | The `exchange-adapter` key printed by `pnpm --filter api db:seed:services` in signals-dpg |
+
+With both set and signals-search running, `run.sh` also checks that `remove`
+on A deletes B's copies from signals-search.
 
 ## Signing and verification
 

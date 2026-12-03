@@ -72,7 +72,8 @@ x-handshake-env: &handshake-env
   VAULT_SECRET_ID: exchange-keygen-local-secret
   WELL_KNOWN_OUT: /srv/pub
   SSL_CERT_FILE: /tls/ca/ca.crt
-  # Purge target: the stub, until signals-search has the endpoint (R1.3).
+  # Purge target. The stub by default; exchange A's handshake overrides it
+  # to reach signals-search (EXCHANGE_A_SIGNALS_SEARCH_URL).
   SIGNALS_SEARCH_URL: http://exchange-stub-upstream:8080
   # Where register and publish read the item schemas this exchange serves.
   SIGNALS_API_URL: http://signals-api:2742
@@ -286,6 +287,10 @@ services:
       EXCHANGE_NAME: Exchange A
       REGISTRY_URL: http://exchange-registry:8081
       HANDSHAKE_LOG: /var/log/exchange/handshake-a.log
+      # With signals-search running (--profile search): http://signals-search-api:3100
+      # and the exchange-adapter service user's API key. Unset: the purge goes to the stub.
+      SIGNALS_SEARCH_URL: ${EXCHANGE_A_SIGNALS_SEARCH_URL:-http://exchange-stub-upstream:8080}
+      SIGNALS_SEARCH_API_KEY: ${EXCHANGE_A_SIGNALS_SEARCH_API_KEY:-}
     volumes:
       - exchange-tls:/tls:ro
       - exchange-a-well-known:/srv/pub
