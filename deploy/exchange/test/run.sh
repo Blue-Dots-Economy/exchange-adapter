@@ -1,17 +1,20 @@
 #!/bin/sh
 # Signing, verification and the handshake between the two local exchanges.
-# Needs the stack with the test peer running, from signals-dpg/local-setup:
-#   docker compose -f docker-compose.exchange.yml --profile exchange-peer up -d
+# Needs both stacks running, from signals-dpg/local-setup (LOCAL_SETUP.md §8):
+#   docker compose -f docker-compose.exchange.yml up -d
+#   docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
+#     -f docker-compose.exchange.yml --profile keycloak up -d
 # Run from the repository root. Takes a few minutes: suspend and remove reach
 # the receiver only once its cached registry lookup expires (60 s).
 #
 #   SIGNALS_DPG_DIR   signals-dpg/local-setup (default: ../../signals-dpg/local-setup)
 #   QUICK=1           only the signature checks, no handshake steps
+#   EXCHANGE_A_PORT   exchange A's adapter on the host (default 8092), for /crawl/sync
 set -eu
 
 repo=$PWD
 setup=${SIGNALS_DPG_DIR:-$repo/../../signals-dpg/local-setup}
-network=${EXCHANGE_NETWORK:-signals-dpg_default}
+network=bluedots-exchanges
 a=exchange-a.local
 b=exchange-b.local
 registry_a=${EXCHANGE_A_REGISTRY_URL:-http://localhost:8094}
@@ -22,22 +25,34 @@ job=https://$b/$job_path
 profile=https://$b/$profile_path
 mapping=https://$a/mappings/$b/job_posting_1.0.yaml
 
-if [ "$(docker inspect -f '{{.State.Running}}' exchange-b-adapter 2>/dev/null)" != true ]; then
-	echo "run.sh: exchange-b-adapter is not running; start it with --profile exchange-peer" >&2
-	exit 1
-fi
+for side in a b; do
+	if [ "$(docker inspect -f '{{.State.Running}}' exchange-$side-adapter 2>/dev/null)" != true ]; then
+		echo "run.sh: exchange-$side-adapter is not running; start stack ${side} (LOCAL_SETUP.md §8)" >&2
+		exit 1
+	fi
+done
 
 step() { printf '\n== %s\n' "$*"; }
 
-# handshake.py for one exchange: handshake a|b <command> [args]
+# handshake.py for one exchange, in its own stack: handshake a|b <command> [args]
+# A's purge reaches signals-search when EXCHANGE_A_SIGNALS_SEARCH_URL and
+# EXCHANGE_A_SIGNALS_SEARCH_API_KEY are set; B's always goes to its stub.
 handshake() {
 	side=$1
 	shift
-	(cd "$setup" && docker compose -f docker-compose.exchange.yml --profile exchange-peer \
-		run --rm -T "exchange-$side-handshake" "$@") 2>&1 | grep -vE '^ ?(Container|Network|Volume)|^$'
+	if [ "$side" = a ]; then
+		(cd "$setup" && EXCHANGE_SIGNALS_SEARCH_URL=${EXCHANGE_A_SIGNALS_SEARCH_URL:-} \
+			EXCHANGE_SIGNALS_SEARCH_API_KEY=${EXCHANGE_A_SIGNALS_SEARCH_API_KEY:-} \
+			docker compose -f docker-compose.exchange.yml run --rm -T exchange-handshake "$@")
+	else
+		(cd "$setup" && EXCHANGE_SIGNALS_SEARCH_URL= EXCHANGE_SIGNALS_SEARCH_API_KEY= \
+			docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
+			-f docker-compose.exchange.yml run --rm -T exchange-handshake "$@")
+	fi 2>&1 | grep -vE '^ ?(Container|Network|Volume)|^$'
 }
 
-# go test against B's receiver, signing as A: check [-run NAME] [VAR=value ...]
+# go test against B's receiver, signing as A with A's key from A's Vault (on
+# the host port): check [-run NAME] [VAR=value ...]
 check() {
 	run=TestSignedMessageAccepted\|TestRejected
 	if [ "${1:-}" = -run ]; then run=$2; shift 2; fi
@@ -45,9 +60,9 @@ check() {
 	for kv in "$@"; do vars="$vars -e $kv"; done
 	out=$(mktemp)
 	# shellcheck disable=SC2086
-	if docker run --rm --network "$network" -v "$repo":/src -w /src \
-		-v exchange-adapter-gomod:/go/pkg/mod \
-		-e VAULT_ADDR=http://exchange-vault:8200 -e VAULT_TOKEN=exchange-local-root \
+	if docker run --rm --network "$network" --add-host host.docker.internal:host-gateway \
+		-v "$repo":/src -w /src -v exchange-adapter-gomod:/go/pkg/mod \
+		-e VAULT_ADDR=http://host.docker.internal:${EXCHANGE_A_VAULT_PORT:-8200} -e VAULT_TOKEN=exchange-local-root \
 		-e RECEIVER_URL=http://exchange-b-adapter:8081/exchange/v1/receiver \
 		$vars golang:1.26 \
 		go test -count=1 -tags exchange_integration -run "$run" -v ./deploy/exchange/test/ >"$out" 2>&1; then
@@ -63,14 +78,20 @@ check() {
 	fi
 }
 
-# purged NAME SINCE: the purge for NAME reached signals-search (the stub) after SINCE
+# purged NAME SINCE: the purge for NAME reached B's signals-search (its stub) after SINCE
 purged() {
-	if docker logs --since "$2" exchange-stub-upstream 2>&1 | grep -q "DELETE /v1/exchanges/$1/records"; then
+	if docker logs --since "$2" exchange-b-stub-upstream 2>&1 | grep -q "DELETE /v1/exchanges/$1/records"; then
 		echo "purge of $1 reached signals-search"
 	else
 		echo "run.sh: no purge of $1 since $2" >&2
 		exit 1
 	fi
+}
+
+# sql CONTAINER QUERY: one value from a stack's Postgres, with the container's
+# own user and database (they differ per stack and are not set on the host)
+sql() {
+	docker exec "$1" sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgresdb}" -tAc "$0"' "$2"
 }
 
 # served EDGE PATH: the front door serves PATH
@@ -92,8 +113,9 @@ if [ -z "${QUICK:-}" ]; then
 	step "register and publish both exchanges"
 	handshake a register
 	handshake b register
-	handshake a publish
-	handshake b publish
+	# Each lets the other keep its records an hour (R1.4: the sync's expiry).
+	handshake a publish --projection-ttl 3600
+	handshake b publish --projection-ttl 3600
 	handshake a verify --network-id $b
 	handshake b verify --network-id $a
 	served exchange-b-edge "$job_path"
@@ -110,6 +132,7 @@ if [ -z "${QUICK:-}" ]; then
 		-d "{\"filters\":{\"participantId\":{\"eq\":\"$b\"}}}" "$registry_a/api/v1/Participant/search")
 	if printf '%s' "$stored" | grep -q "\"mapping\":\"$mapping\""; then
 		echo "A's registry holds the mapping for $b"
+		served exchange-a-edge "mappings/$b/job_posting_1.0.yaml"
 	else
 		echo "run.sh: A's registry has no mapping for $b: $stored" >&2
 		exit 1
@@ -153,10 +176,7 @@ check -run TestExpectation EXPECT=ACK WAIT_SECONDS=90
 if [ -n "${EXCHANGE_A_SIGNALS_SEARCH_API_KEY:-}" ] && [ -n "${EXCHANGE_A_SIGNALS_SEARCH_URL:-}" ] &&
 	[ "$(docker inspect -f '{{.State.Running}}' signals-search-api 2>/dev/null)" = true ]; then
 	step "remove B on A: B's copies deleted from A's signals-search"
-	copies() {
-		docker exec signals-postgres psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgresdb}" -tAc \
-			"SELECT count(*) FROM exchange_items WHERE exchange_id = '$b'"
-	}
+	copies() { sql signals-postgres "SELECT count(*) FROM exchange_items WHERE exchange_id = '$b'"; }
 	curl -sf -X POST "http://localhost:${SEARCH_API_PORT:-3100}/v1/publish" \
 		-H "x-api-key: $EXCHANGE_A_SIGNALS_SEARCH_API_KEY" -H 'content-type: application/json' -d '{
 		"sourceExchangeId": "'"$b"'", "syncRunId": "5b0d0000-0000-4000-8000-000000000013", "ttlSeconds": 3600,
@@ -171,6 +191,44 @@ if [ -n "${EXCHANGE_A_SIGNALS_SEARCH_API_KEY:-}" ] && [ -n "${EXCHANGE_A_SIGNALS
 	[ "$(copies)" = 0 ] || { echo "run.sh: B's copies are still in signals-search after remove" >&2; exit 1; }
 	echo "B's copies deleted"
 	admit_both a $b
+fi
+
+# Sync (R1.4): B's live job postings copied into A's signals-search. Only with
+# both signals-searches running and each adapter given its key
+# (EXCHANGE_SIGNALS_SEARCH_API_KEY in each stack, LOCAL_SETUP.md §8.4).
+# Postings are created and withdrawn in B's web app.
+adapter_key() { docker exec "exchange-$1-adapter" printenv SIGNALS_SEARCH_API_KEY 2>/dev/null || true; }
+if [ "$(docker inspect -f '{{.State.Running}}' signals-search-api 2>/dev/null)" = true ] &&
+	[ "$(docker inspect -f '{{.State.Running}}' signals-b-search-api 2>/dev/null)" = true ] &&
+	[ "$(adapter_key a)" != not-set ] && [ -n "$(adapter_key a)" ] &&
+	[ "$(adapter_key b)" != not-set ] && [ -n "$(adapter_key b)" ]; then
+	step "sync: B's live job postings copied to A's signals-search"
+	on_b=$(sql signals-b-postgres "SELECT count(*) FROM items WHERE item_domain = 'provider'
+		AND item_type = 'job_posting_1.0' AND lifecycle_status = 'live'")
+	if [ "$on_b" = 0 ]; then
+		echo "B holds no live job posting; create one in B's web app and run again to check the sync"
+	else
+		since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+		curl -sf -X POST "http://localhost:${EXCHANGE_A_PORT:-8092}/crawl/sync" \
+			-H 'content-type: application/json' -d '{"exchangeId":"'"$b"'"}' >/dev/null ||
+			{ echo "run.sh: A's adapter refused /crawl/sync" >&2; exit 1; }
+		copies=""
+		for _ in $(seq 1 30); do
+			if docker logs --since "$since" exchange-a-adapter 2>&1 | grep -q "exchange synced"; then
+				copies=$(sql signals-postgres "SELECT count(*) FROM exchange_items WHERE exchange_id = '$b'
+					AND item_type = 'job_posting_1.0'")
+				break
+			fi
+			sleep 2
+		done
+		if [ "$copies" = "$on_b" ]; then
+			echo "A holds $copies of B's $on_b live job postings"
+		else
+			docker logs --since "$since" exchange-a-adapter 2>&1 | grep catalogcrawler | tail -5 >&2
+			echo "run.sh: A holds ${copies:-no} copies of B's $on_b live job postings" >&2
+			exit 1
+		fi
+	fi
 fi
 
 step "all checks passed"

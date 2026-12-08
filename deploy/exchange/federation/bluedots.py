@@ -59,9 +59,12 @@ def now_utc():
 # --- Vault ----------------------------------------------------------------
 
 def _http_json(method, url, body=None, headers=None, timeout=15):
+    # A JSON content type only with a body: signals-search (Fastify) refuses an
+    # empty body declared as JSON, which is what a DELETE would send.
+    sent = {} if body is None else {"Content-Type": "application/json"}
     request = urllib.request.Request(
         url, method=method, data=None if body is None else json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", **(headers or {})})
+        headers={**sent, **(headers or {})})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read()

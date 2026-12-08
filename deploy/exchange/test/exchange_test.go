@@ -89,7 +89,19 @@ type reply struct {
 	status    int
 	code      string
 	ack       string
+	answered  bool // a sync answer (R1.4): message.items present
 	signature string
+}
+
+// codeSearchUnavailable is exchangeSync's answer when signals-search could not
+// be read. It is sent only after validateSign and checkCrossNetworkRequester
+// passed, so it shows the message was trusted.
+const codeSearchUnavailable = "NET_DOWNSTREAM_UNAVAILABLE"
+
+// accepted reports whether the receiver trusted the message: an ACK, a sync
+// answer, or signals-search unavailable behind the trust checks.
+func (r reply) accepted() bool {
+	return (r.status == http.StatusOK && (r.ack == "ACK" || r.answered)) || r.code == codeSearchUnavailable
 }
 
 func send(t *testing.T, body []byte, auth string) reply {
@@ -114,6 +126,7 @@ func send(t *testing.T, body []byte, auth string) reply {
 			Error struct {
 				Code string `json:"code"`
 			} `json:"error"`
+			Items json.RawMessage `json:"items"`
 		} `json:"message"`
 	}
 	_ = json.Unmarshal(raw, &parsed)
@@ -121,7 +134,8 @@ func send(t *testing.T, body []byte, auth string) reply {
 	if ack == "" {
 		ack = parsed.Message.Status
 	}
-	return reply{status: resp.StatusCode, code: parsed.Message.Error.Code, ack: ack, signature: resp.Header.Get("Signature")}
+	return reply{status: resp.StatusCode, code: parsed.Message.Error.Code, ack: ack,
+		answered: len(parsed.Message.Items) > 0, signature: resp.Header.Get("Signature")}
 }
 
 func TestSignedMessageAccepted(t *testing.T) {
@@ -129,11 +143,11 @@ func TestSignedMessageAccepted(t *testing.T) {
 	body := discover(t)
 	now := time.Now()
 	got := send(t, body, authHeader(t, body, keyID, key, now, now.Add(5*time.Minute)))
-	if got.status != http.StatusOK || got.ack != "ACK" {
-		t.Fatalf("got %+v, want 200 ACK", got)
+	if !got.accepted() {
+		t.Fatalf("got %+v, want it accepted (ACK, a sync answer, or %s)", got, codeSearchUnavailable)
 	}
 	if !strings.Contains(got.signature, `keyId="`+receiver+"|") {
-		t.Fatalf("ACK not signed by %s: %q", receiver, got.signature)
+		t.Fatalf("answer not signed by %s: %q", receiver, got.signature)
 	}
 }
 
@@ -175,7 +189,7 @@ func TestRejected(t *testing.T) {
 }
 
 // TestExpectation sends signed discovers until the reply matches EXPECT
-// ("ACK" or an error code) or WAIT_SECONDS pass. run.sh uses it after each
+// ("ACK" for accepted, see reply.accepted, or an error code) or WAIT_SECONDS pass. run.sh uses it after each
 // handshake step, since a registry change reaches the receiver only when its
 // cached lookup expires.
 func TestExpectation(t *testing.T) {
@@ -195,7 +209,7 @@ func TestExpectation(t *testing.T) {
 		body := discover(t)
 		now := time.Now()
 		got := send(t, body, authHeader(t, body, keyID, key, now, now.Add(5*time.Minute)))
-		if (want == "ACK" && got.status == http.StatusOK && got.ack == "ACK") || got.code == want {
+		if (want == "ACK" && got.accepted()) || (want != "ACK" && got.code == want) {
 			return
 		}
 		if time.Now().After(deadline) {

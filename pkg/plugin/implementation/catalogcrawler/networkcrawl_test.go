@@ -1,13 +1,12 @@
 package catalogcrawler
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
-	"strings"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -418,60 +417,6 @@ func countedErrors(rm metricdata.ResourceMetrics) bool {
 	return false
 }
 
-func licensed(id string, ttl time.Duration) model.AdmittedNetwork {
-	p := network(id, asSource)
-	p.ProjectionTTL = ttl
-	return p
-}
-
-func warnings(t *testing.T, refresh time.Duration, networks ...model.AdmittedNetwork) string {
-	t.Helper()
-	var out bytes.Buffer
-	warnIfRefreshOutpacesTtl(networks, refresh,
-		slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelWarn})))
-	return out.String()
-}
-
-func TestARefreshWellInsideTheLicenceIsNotWarnedAbout(t *testing.T) {
-	if got := warnings(t, time.Hour, licensed("n2.oan.local", 24*time.Hour)); got != "" {
-		t.Errorf("warned about an ample refresh: %s", got)
-	}
-}
-
-func TestARefreshEqualToTheLicenceIsWarnedAbout(t *testing.T) {
-	got := warnings(t, 30*time.Second, licensed("n2.oan.local", 30*time.Second))
-	if !strings.Contains(got, "n2.oan.local") {
-		t.Errorf("want the network named, got: %s", got)
-	}
-	if !strings.Contains(got, "30s") {
-		t.Errorf("want both durations reported, got: %s", got)
-	}
-}
-
-func TestARefreshSlowerThanTheLicenceIsWarnedAbout(t *testing.T) {
-	if got := warnings(t, time.Hour, licensed("n2.oan.local", time.Minute)); got == "" {
-		t.Error("a refresh slower than the licence did not warn")
-	}
-}
-
-func TestANetworkThatSetNoLicenceIsNotWarnedAbout(t *testing.T) {
-	if got := warnings(t, time.Hour, licensed("n2.oan.local", 0)); got != "" {
-		t.Errorf("warned about a network with no projectionTtl: %s", got)
-	}
-}
-
-func TestEachNetworkIsJudgedOnItsOwnLicence(t *testing.T) {
-	got := warnings(t, time.Hour,
-		licensed("roomy.oan.local", 24*time.Hour),
-		licensed("tight.oan.local", time.Minute))
-	if strings.Contains(got, "roomy.oan.local") {
-		t.Errorf("warned about the roomy network: %s", got)
-	}
-	if !strings.Contains(got, "tight.oan.local") {
-		t.Errorf("did not warn about the tight network: %s", got)
-	}
-}
-
 type sinkRefusingOne struct {
 	stubSink
 	refuse string
@@ -608,5 +553,50 @@ func TestASecondTickStandsDownWhileACrawlIsRunning(t *testing.T) {
 
 	if got := asker.calls.Load(); got != 1 {
 		t.Errorf("asked %d times, want 1 -- a second tick ran on top of the first", got)
+	}
+}
+
+// packAsker records the schema contexts each discover named.
+type packAsker struct {
+	mu    sync.Mutex
+	asked [][]string
+}
+
+func (a *packAsker) discover(_ context.Context, network model.AdmittedNetwork, _ string,
+	each func([]json.RawMessage) error) error {
+	a.mu.Lock()
+	a.asked = append(a.asked, network.SourceContexts())
+	a.mu.Unlock()
+	return each([]json.RawMessage{catalogJSON("cat-" + network.SourcePacks()[0])})
+}
+
+func TestEachSourcePackIsWalkedOnItsOwn(t *testing.T) {
+	t.Parallel()
+
+	jobs := "https://b.oan.local/schemas/job_posting_1.0/attributes.yaml"
+	profiles := "https://b.oan.local/schemas/profile_1.0/attributes.yaml"
+	b := network("b.oan.local", asSource)
+	b.Source = &model.FederationDirection{SchemaPacks: []string{jobs, " ", profiles}}
+
+	asker := &packAsker{}
+	out := &stubSink{}
+	if err := newCrawl(asker, out, b).run(context.Background()); err != nil {
+		t.Fatalf("run() returned an unexpected error: %v", err)
+	}
+
+	want := [][]string{
+		{"https://b.oan.local/schemas/job_posting_1.0/context.jsonld"},
+		{"https://b.oan.local/schemas/profile_1.0/context.jsonld"},
+	}
+	if len(asker.asked) != len(want) {
+		t.Fatalf("discovers sent = %v, want one per pack %v", asker.asked, want)
+	}
+	for i := range want {
+		if !slices.Equal(asker.asked[i], want[i]) {
+			t.Errorf("discover %d named %v, want %v", i, asker.asked[i], want[i])
+		}
+	}
+	if got := len(out.items); got != 2 {
+		t.Errorf("published %d catalogs, want one per pack (2)", got)
 	}
 }

@@ -26,6 +26,31 @@ plugins:
     config:
       serviceName: "bluedots-exchange-adapter"
       metricNamePrefix: "exchange"
+  # Shared with the modules below through the anchors.
+  registry: &registry
+    id: sunbirdRegistry
+    config:
+      url: http://exchange-registry:8081/api/v1
+      cacheTTL: 60s
+  keyManager: &keyManager
+    id: keymanager
+    config:
+      vaultAddr: http://exchange-vault:8200
+      kvVersion: v2
+      vaultPath: secret/data/keys
+  # Sync job (R1.4): copies each admitted source exchange's records into this
+  # exchange's signals-search. Signs with the keyset in Vault.
+  crawler:
+    id: crawler
+    config:
+      participantId: exchange-a.local
+      federationEnabled: "true"
+      signingKeyFrom: keyManager
+      federationSink: signalsSearch
+      signalsSearchUrl: http://signals-search-api:3100
+      signalsSearchApiKeyEnv: SIGNALS_SEARCH_API_KEY
+      federationRefreshSeconds: "900"
+      federationPageSize: "100"
 modules:
   # Accepts signed calls from other exchanges.
   - name: exchangeReceiver
@@ -35,17 +60,8 @@ modules:
       role: bpp
       subscriberId: exchange-a.local
       plugins:
-        registry: &registry
-          id: sunbirdRegistry
-          config:
-            url: http://exchange-registry:8081/api/v1
-            cacheTTL: 60s
-        keyManager: &keyManager
-          id: keymanager
-          config:
-            vaultAddr: http://exchange-vault:8200
-            kvVersion: v2
-            vaultPath: secret/data/keys
+        registry: *registry
+        keyManager: *keyManager
         cache: &cache
           id: cache
           config:
@@ -56,10 +72,12 @@ modules:
             clockSkewToleranceSeconds: "5"
         signer: &signer
           id: signer
-        router:
-          id: router
-          config:
-            routingConfig: /app/config/routing/exchange-a-receiver.yaml
+        # Answers a sync discover from this exchange's signals-search (R1.4).
+        steps:
+          - id: exchangeSync
+            config:
+              signalsSearchUrl: http://signals-search-api:3100
+              signalsSearchApiKeyEnv: SIGNALS_SEARCH_API_KEY
         middleware:
           - id: reqpreprocessor
             config:
@@ -68,7 +86,7 @@ modules:
       steps:
         - validateSign
         - checkCrossNetworkRequester
-        - addRoute
+        - exchangeSync
         - signAck
   # Signs and sends a call to another exchange. Internal only.
   - name: exchangeCaller
@@ -96,3 +114,9 @@ modules:
         - addRoute
         - sign
         - validateAckSign
+  # Internal: run a sync now (POST /crawl/sync {"exchangeId": "…"}). Not on the
+  # front door, so other exchanges cannot reach it.
+  - name: crawl
+    path: /crawl/
+    handler:
+      type: catalogCrawl

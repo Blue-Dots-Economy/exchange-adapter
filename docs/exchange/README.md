@@ -13,31 +13,41 @@ Exchange settings), so the code keeps upstream's names as defaults.
 
 ## Local stack
 
-`deploy/exchange/docker-compose.yml` runs this Blue Dots instance's exchange,
-`exchange-a.local`. A test peer, `exchange-b.local`, starts with
-`--profile exchange-peer`. Each exchange has its own front door (TLS), adapter
-and registry; they share Vault and a local CA. The registries keep their data
-in the Blue Dots Postgres and the adapters cache lookups in the Blue Dots Redis,
-so the stack runs through `signals-dpg/local-setup/docker-compose.exchange.yml`
-(signals-dpg `LOCAL_SETUP.md` §8), with signals-dpg cloned next to
-`bluedots-exchange/`:
+Two Blue Dots stacks simulate two deployments, each with its own exchange:
+
+| Stack | Compose project | Exchange | Signals |
+|---|---|---|---|
+| A | `signals-dpg` | `exchange-a.local` | postgres, redis, API, UI |
+| B | `signals-dpg-b` (settings in `stack-b.env`) | `exchange-b.local` | postgres, redis, API, UI (port 3000) |
+
+`deploy/exchange/docker-compose.yml` is one exchange: front door (TLS), adapter,
+registry and Vault. Its registry keeps data in its stack's Postgres and its
+adapter caches lookups in its stack's Redis, so it runs through
+`signals-dpg/local-setup/docker-compose.exchange.yml` (signals-dpg
+`LOCAL_SETUP.md` §8), with signals-dpg cloned next to `bluedots-exchange/`. The
+stacks meet only on the Docker network `bluedots-exchanges` and trust each other
+through the CA in the volume `bluedots-exchange-tls`.
 
 ```sh
 cd <parent>/signals-dpg/local-setup
-docker compose -f docker-compose.exchange.yml build exchange-a-adapter
-docker compose -f docker-compose.exchange.yml --profile exchange-peer up -d
+docker network create bluedots-exchanges          # once
+docker volume create bluedots-exchange-tls        # once
+docker compose -f docker-compose.exchange.yml build exchange-adapter
+docker compose -f docker-compose.exchange.yml up -d
+docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
+  -f docker-compose.exchange.yml --profile keycloak up -d
 curl -s localhost:8092/health     # "service":"bluedots-exchange-adapter"
 ```
 
-| Service | Host port | Purpose |
+| Service (container in A / B) | Host port A / B | Purpose |
 |---|---|---|
-| `exchange-a-adapter`, `exchange-b-adapter` | `8092`, `8093` | Adapters; config `deploy/exchange/config/`. B: `--profile exchange-peer` |
-| `exchange-a-edge`, `exchange-b-edge` | `8443`, `8444` | Front doors on `https://exchange-a.local`, `https://exchange-b.local`: the published documents and `/discover` |
-| `exchange-registry`, `exchange-b-registry` | `8094`, `8095` | Sunbird RC v2.1.0, databases `registry` and `registry_b`; schemas in `deploy/exchange/registry/schemas/` |
-| `exchange-vault` | `8200` | Vault in dev mode (in memory); root token `exchange-local-root` |
-| `exchange-vault-init`, `exchange-keygen`, `exchange-certs`, `exchange-registry-dbinit` | - | One-shot: AppRoles, keysets, local CA and certificates, registry databases |
-| `exchange-a-handshake`, `exchange-b-handshake` | - | `handshake.py`, run on demand (Handshake) |
-| `exchange-stub-upstream` | - | Receives what a receiver forwards, and B's purge (A's too, unless pointed at signals-search); returns 200 |
+| `exchange-adapter` (`exchange-a-adapter` / `exchange-b-adapter`) | `8092` / `8093` | Adapter; config `deploy/exchange/config/<prefix>.yaml` |
+| `exchange-edge` | `8443` / `8444` | Front door on `https://<exchangeId>`: the published documents, schemas, mappings and `/discover` |
+| `exchange-registry` | `8094` / `8095` | Sunbird RC v2.1.0, database `registry` in its stack's Postgres; schemas in `deploy/exchange/registry/schemas/` |
+| `exchange-vault` | `8200` / `8201` | Vault in dev mode (in memory); root token `exchange-local-root` |
+| `exchange-vault-init`, `exchange-keygen`, `exchange-certs`, `exchange-registry-dbinit` | - | One-shot: AppRoles, keyset, the shared CA and this exchange's certificate, registry database |
+| `exchange-handshake` | - | `handshake.py`, run on demand (Handshake) |
+| `exchange-stub-upstream` | - | Receives the purge unless pointed at signals-search; returns 200 |
 
 Only the front doors are meant for other exchanges. The adapter ports are
 published for local testing: `/exchange/v1/caller/` takes unsigned requests.
@@ -57,13 +67,18 @@ Run all checks (signatures, agreement, suspend, re-admit, remove, purge):
 
 ## Handshake
 
+Documents each exchange publishes, with samples, and what `admit` stores:
+[HANDSHAKE-DOCUMENTS.md](HANDSHAKE-DOCUMENTS.md).
+
 `handshake.py` connects, suspends and removes other exchanges. It is
 OpenAgriNet's federation tool, copied with its user-facing names made
 configurable, plus Blue Dots commands (`deploy/exchange/federation/`; origin and
 changes in `SOURCE`). Run it as the exchange it acts for:
 
 ```sh
-docker compose -f docker-compose.exchange.yml run --rm exchange-a-handshake <command>
+docker compose -f docker-compose.exchange.yml run --rm exchange-handshake <command>      # A
+docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
+  -f docker-compose.exchange.yml run --rm exchange-handshake <command>                  # B
 ```
 
 | Command | What it does |
@@ -79,7 +94,7 @@ docker compose -f docker-compose.exchange.yml run --rm exchange-a-handshake <com
 
 Connect A and B:
 
-| Step | Command (`a` or `b` in the service name) |
+| Step | Command (in A's or B's stack) |
 |---|---|
 | 1 | `register` on A and on B |
 | 2 | `publish` on A and on B |
@@ -87,8 +102,8 @@ Connect A and B:
 | 4 | On B: the same for `exchange-a.local` |
 
 Every command appends a JSON line (time, command, exchange id, direction,
-status before and after, result) to `/var/log/exchange/handshake-<a|b>.log`
-in the `exchange-handshake-log` volume.
+status before and after, result) to `/var/log/exchange/handshake.log`
+in the stack's `exchange-handshake-log` volume.
 
 ### Schemas and mappings
 
@@ -113,23 +128,91 @@ admit --network-id exchange-b.local --direction source --schema-packs all \
         https://exchange-a.local/mappings/exchange-b.local/job_posting_1.0.yaml
 ```
 
+`deploy/exchange/mappings/mappings_test.go` runs every mapping file on a sample
+record (`go test ./deploy/exchange/mappings/`); a file that fails there would stop
+the sync of its pack.
+
 The mapping is stored in the source agreement (`federationRole.source.schemaMappings`).
 Admitting again replaces the entry for a pack named in `--map` and keeps the others.
 A pack without an entry is stored as is under the item type of the same name. The
-sync job (R1.4) applies the mapping; until then it is recorded only.
+sync applies the mapping (Sync, below).
 
 The purge calls `DELETE /v1/exchanges/<id>/records` on signals-search with the
-`exchange-adapter` service user's API key. B's purge always goes to the stub,
-since only one signals-search runs locally. A's purge goes to the stub unless
+`exchange-adapter` service user's API key. It goes to the stack's stub unless
 both variables below are set when the command runs:
 
 | Variable | Value |
 |---|---|
-| `EXCHANGE_A_SIGNALS_SEARCH_URL` | `http://signals-search-api:3100` (signals-search started with `--profile search`) |
-| `EXCHANGE_A_SIGNALS_SEARCH_API_KEY` | The `exchange-adapter` key printed by `pnpm --filter api db:seed:services` in signals-dpg |
+| `EXCHANGE_SIGNALS_SEARCH_URL` | `http://signals-search-api:3100` (signals-search started with `--profile search` in that stack) |
+| `EXCHANGE_SIGNALS_SEARCH_API_KEY` | That stack's `exchange-adapter` key, printed by `pnpm --filter api db:seed:services` in signals-dpg |
 
-With both set and signals-search running, `run.sh` also checks that `remove`
-on A deletes B's copies from signals-search.
+`run.sh` reads A's values as `EXCHANGE_A_SIGNALS_SEARCH_URL` and
+`EXCHANGE_A_SIGNALS_SEARCH_API_KEY`; with both set and A's signals-search running,
+it also checks that `remove` on A deletes B's copies from signals-search. B's
+purge always goes to B's stub.
+
+## Sync
+
+Each exchange copies the shareable records of every exchange it admitted as a
+source into its own signals-search. The Crawler does it, inside the adapter.
+
+```mermaid
+sequenceDiagram
+  participant CA as Crawler (adapter A)
+  participant EB as Front door B
+  participant RB as Receiver B
+  participant SB as signals-search B
+  participant SA as signals-search A
+  loop each source pack, each page of 100
+    CA->>EB: signed discover: one schemaContext, pagination
+    EB->>RB: /exchange/v1/receiver/discover
+    RB->>RB: validateSign, checkCrossNetworkRequester
+    RB->>SB: POST /v1/discover, scope.purpose sync
+    SB-->>RB: items, meta
+    RB-->>CA: signed on_discover: items, meta
+    CA->>CA: mapping, when the agreement names one
+    CA->>SA: POST /v1/publish (syncRunId, ttlSeconds = projectionTtl)
+  end
+  CA->>SA: POST /v1/publish complete: true
+```
+
+| Part | Where |
+|---|---|
+| Message between exchanges | The signals-search sync request and response inside a signed Beckn `context`: A sends `message: {intent, pagination: {limit, offset}, scope: {purpose: sync}}`; B answers signals-search's `message: {items[], meta}` unchanged |
+| B's answer | Step `exchangeSync` in the receiver. The item type comes from the one pack in `schemaContext`, which `checkCrossNetworkRequester` has checked against A's agreement, never from the message. |
+| A's copy | One run per exchange and pack (`syncRunId`). Records are kept for the source's `projectionTtl`. `complete: true` after a clean walk deletes what B no longer returns; a walk, publish or mapping file that fails sends no `complete`, so nothing is deleted. |
+| Mapping | `required`, then `response`, of the agreed mapping file on `{"record": …}`; the result gives `item_state` and `item_locations`. A record that fails is skipped and counted. |
+| Expiry | `publish --projection-ttl <seconds>` on the source; locally 3600 |
+
+Crawler settings (`plugins.crawler.config`):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `participantId` | - | This exchange's id |
+| `federationEnabled` | `false` | `"true"` runs the sync |
+| `signingKeyFrom` | `config` | `keyManager`: sign with the keyset of the top-level `plugins.keyManager` (Vault); ADR-0005 |
+| `federationSink` | `beckn` | `signalsSearch`: publish to signals-search |
+| `signalsSearchUrl`, `signalsSearchApiKeyEnv` | - | signals-search, and the environment variable holding the `exchange-adapter` key |
+| `federationRefreshSeconds` | `900` | Interval for every source exchange |
+| `federationRefresh.<exchangeId>` | - | Interval for one exchange |
+| `federationPageSize` | `100` | Records per page (signals-search's maximum) |
+
+An exchange is synced again after its interval, never later than half its
+`projectionTtl`. The Crawler checks every 30 s (`catalogIntervalSeconds`), and
+syncs one exchange at a time. To sync one now:
+
+```sh
+curl -s -X POST localhost:8092/crawl/sync -H 'Content-Type: application/json' \
+  -d '{"exchangeId":"exchange-b.local"}'     # 202 started; 409 while a sync runs
+```
+
+`/crawl/` is on the adapter's internal port only, never on the front door.
+
+`exchangeSync` takes `signalsSearchUrl`, `signalsSearchApiKeyEnv` and
+`timeoutSeconds` (default 10). Locally both read the key from
+`SIGNALS_SEARCH_API_KEY`, set from `EXCHANGE_SIGNALS_SEARCH_API_KEY` in each stack;
+until it is set, signals-search refuses the calls and nothing is copied. With a
+live job posting on B, `run.sh` checks that A holds a copy of each.
 
 ## Signing and verification
 

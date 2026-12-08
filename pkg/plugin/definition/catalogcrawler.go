@@ -5,6 +5,13 @@ import (
 	"time"
 )
 
+// CrawlerKeys is implemented by a Crawler that can sign with this deployment's
+// own keys. The adapter hands it the key manager before Start, so the crawl
+// signs with the keyset the sign step uses rather than a key in config.
+type CrawlerKeys interface {
+	UseKeyManager(km KeyManager)
+}
+
 // Crawler runs the decentralized-catalog crawl: discovering indexes,
 // detecting which catalogs changed, and pushing each changed catalog's
 // current content onward -- as background scheduled jobs, plus an on-demand

@@ -1,45 +1,28 @@
-# Blue Dots exchange layer, local only. Exchange A is this Blue Dots
-# instance's exchange. Exchange B is a test peer, started only with
-# --profile exchange-peer, so A's signatures can be verified by another
-# exchange. Each exchange has its own front door (TLS), adapter and registry;
-# they share Vault (dev mode) and a local CA. Registries keep their data in the
-# Blue Dots Postgres and the adapters cache lookups in the Blue Dots Redis, so
-# this file runs only through signals-dpg/local-setup/docker-compose.exchange.yml.
-# Credentials below are local-only.
+# Blue Dots exchange layer, local only: one exchange for the Blue Dots stack it
+# runs in. Its registry keeps data in that stack's Postgres and its adapter
+# caches lookups in that stack's Redis, so this file runs only through
+# signals-dpg/local-setup/docker-compose.exchange.yml. Credentials below are
+# local-only.
+#
+# Two stacks simulate two deployments: exchange A in project signals-dpg (the
+# defaults below), exchange B in project signals-dpg-b (signals-dpg/local-setup/
+# stack-b.env). They reach each other only through the external network
+# bluedots-exchanges, and trust each other through the CA in the external
+# volume bluedots-exchange-tls. Create both once:
+#   docker network create bluedots-exchanges
+#   docker volume create bluedots-exchange-tls
+#
+# Service names repeat in both stacks, so on the shared network a stack reaches
+# its own containers by container name (${EXCHANGE_PREFIX}-adapter), never by
+# service name.
 #
 # Operator commands (handshake.py), run on demand:
-#   docker compose -f docker-compose.exchange.yml run --rm exchange-a-handshake <command>
-#   docker compose -f docker-compose.exchange.yml run --rm exchange-b-handshake <command>
-
-x-adapter: &adapter
-  image: ${EXCHANGE_ADAPTER_IMAGE:-exchange-adapter:dev}
-  build:
-    context: ../..
-    dockerfile: Dockerfile.adapter-with-plugins
-  restart: unless-stopped
-
-x-adapter-depends: &adapter-depends
-  exchange-keygen:
-    condition: service_completed_successfully
-  exchange-certs:
-    condition: service_completed_successfully
-  redis:
-    condition: service_healthy
-  exchange-stub-upstream:
-    condition: service_started
-
-x-registry: &registry
-  image: ghcr.io/sunbird-rc/sunbird-rc-core:v2.1.0
-  platform: linux/amd64
-  volumes:
-    - ./registry/schemas:/home/sunbirdrc/config/public/_schemas:ro
-  depends_on:
-    exchange-registry-dbinit:
-      condition: service_completed_successfully
+#   docker compose -f docker-compose.exchange.yml run --rm exchange-handshake <command>
 
 x-registry-env: &registry-env
   connectionInfo_username: ${POSTGRES_USER:-postgres}
   connectionInfo_password: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+  connectionInfo_uri: jdbc:postgresql://postgres:5432/registry
   authentication_enabled: "false"
   claims_enabled: "false"
   signature_enabled: "false"
@@ -53,35 +36,10 @@ x-registry-env: &registry-env
   sunbird_sso_realm: unused
   sunbird_sso_url: http://unused/auth
 
-x-edge: &edge
-  image: nginx:1.27-alpine
-  restart: unless-stopped
-
-x-handshake: &handshake
-  image: exchange-federation:dev
-  build:
-    context: ./federation
-  profiles: ["tools"]
-
-x-handshake-env: &handshake-env
-  HANDSHAKE_DESCRIPTOR_PATH: /.well-known/exchange
-  HANDSHAKE_OPERATING_PROFILE: BlueDots/v0.1,Beckn/v2
-  VAULT_ADDR: http://exchange-vault:8200
-  VAULT_PATH: secret/data/keys
-  VAULT_ROLE_ID: exchange-keygen
-  VAULT_SECRET_ID: exchange-keygen-local-secret
-  WELL_KNOWN_OUT: /srv/pub
-  SSL_CERT_FILE: /tls/ca/ca.crt
-  # Purge target. The stub by default; exchange A's handshake overrides it
-  # to reach signals-search (EXCHANGE_A_SIGNALS_SEARCH_URL).
-  SIGNALS_SEARCH_URL: http://exchange-stub-upstream:8080
-  # Where register and publish read the item schemas this exchange serves.
-  SIGNALS_API_URL: http://signals-api:2742
-
 services:
   exchange-vault:
     image: hashicorp/vault:2.2.2
-    container_name: exchange-vault
+    container_name: ${EXCHANGE_PREFIX:-exchange-a}-vault
     command: server -dev -dev-listen-address=0.0.0.0:8200
     environment:
       VAULT_DEV_ROOT_TOKEN_ID: exchange-local-root
@@ -96,12 +54,12 @@ services:
 
   exchange-vault-init:
     image: hashicorp/vault:2.2.2
-    container_name: exchange-vault-init
+    container_name: ${EXCHANGE_PREFIX:-exchange-a}-vault-init
     entrypoint: ["sh", "/init.sh"]
     environment:
       VAULT_ADDR: http://exchange-vault:8200
       VAULT_TOKEN: exchange-local-root
-      EXCHANGE_IDS: exchange-a.local exchange-b.local
+      EXCHANGE_IDS: ${EXCHANGE_ID:-exchange-a.local}
       ADAPTER_TOKEN_TTL: 5m
       ADAPTER_TOKEN_MAX_TTL: 15m
     volumes:
@@ -112,12 +70,10 @@ services:
 
   exchange-keygen:
     image: ${EXCHANGE_ADAPTER_IMAGE:-exchange-adapter:dev}
-    container_name: exchange-keygen
-    entrypoint:
-      - sh
-      - -c
-      - for id in exchange-a.local exchange-b.local; do EXCHANGE_ID=$$id ./exchange-keygen || exit 1; done
+    container_name: ${EXCHANGE_PREFIX:-exchange-a}-keygen
+    entrypoint: ["./exchange-keygen"]
     environment:
+      EXCHANGE_ID: ${EXCHANGE_ID:-exchange-a.local}
       VAULT_ADDR: http://exchange-vault:8200
       VAULT_PATH: secret/data/keys
       VAULT_ROLE_ID: exchange-keygen
@@ -126,27 +82,29 @@ services:
       exchange-vault-init:
         condition: service_completed_successfully
 
-  # A local CA and a certificate per exchange, with the copied network-certs.sh
-  # (see federation/SOURCE).
+  # The shared local CA, created by the first stack to start, and this
+  # exchange's certificate, with the copied network-certs.sh (see federation/SOURCE).
   exchange-certs:
     image: alpine:3.20
-    container_name: exchange-certs
+    container_name: ${EXCHANGE_PREFIX:-exchange-a}-certs
     entrypoint:
       - sh
       - -c
-      - apk add --no-cache bash openssl >/dev/null && for id in exchange-a.local exchange-b.local; do mkdir -p /tls/$$id && cd /tls/$$id && OAN_CA_DIR=/tls/ca bash /network-certs.sh $$id || exit 1; done
+      - apk add --no-cache bash openssl >/dev/null && mkdir -p /tls/$$EXCHANGE_ID && cd /tls/$$EXCHANGE_ID && OAN_CA_DIR=/tls/ca bash /network-certs.sh $$EXCHANGE_ID
+    environment:
+      EXCHANGE_ID: ${EXCHANGE_ID:-exchange-a.local}
     volumes:
       - ./federation/network-certs.sh:/network-certs.sh:ro
       - exchange-tls:/tls
 
-  # Creates the registries' databases in the Blue Dots Postgres when absent.
+  # Creates the registry's database in this stack's Postgres when absent.
   exchange-registry-dbinit:
     image: postgres:17-alpine
-    container_name: exchange-registry-dbinit
+    container_name: ${EXCHANGE_PREFIX:-exchange-a}-registry-dbinit
     entrypoint:
       - sh
       - -c
-      - for db in registry registry_b; do psql -tAc "SELECT 1 FROM pg_database WHERE datname = '$$db'" | grep -q 1 || psql -c "CREATE DATABASE $$db" || exit 1; done
+      - psql -tAc "SELECT 1 FROM pg_database WHERE datname = 'registry'" | grep -q 1 || psql -c "CREATE DATABASE registry"
     environment:
       PGHOST: postgres
       PGUSER: ${POSTGRES_USER:-postgres}
@@ -157,162 +115,131 @@ services:
         condition: service_healthy
 
   exchange-registry:
-    <<: *registry
-    container_name: exchange-registry
-    environment:
-      <<: *registry-env
-      connectionInfo_uri: jdbc:postgresql://postgres:5432/registry
+    image: ghcr.io/sunbird-rc/sunbird-rc-core:v2.1.0
+    platform: linux/amd64
+    container_name: ${EXCHANGE_PREFIX:-exchange-a}-registry
+    environment: *registry-env
+    volumes:
+      - ./registry/schemas:/home/sunbirdrc/config/public/_schemas:ro
     ports:
       - "${EXCHANGE_REGISTRY_PORT:-8094}:8081"
-
-  exchange-b-registry:
-    <<: *registry
-    profiles: ["exchange-peer"]
-    container_name: exchange-b-registry
-    environment:
-      <<: *registry-env
-      connectionInfo_uri: jdbc:postgresql://postgres:5432/registry_b
-    ports:
-      - "${EXCHANGE_B_REGISTRY_PORT:-8095}:8081"
+    depends_on:
+      exchange-registry-dbinit:
+        condition: service_completed_successfully
 
   exchange-stub-upstream:
     image: nginx:1.27-alpine
-    container_name: exchange-stub-upstream
+    container_name: ${EXCHANGE_PREFIX:-exchange-a}-stub-upstream
     volumes:
       - ./stub/nginx.conf:/etc/nginx/conf.d/default.conf:ro
 
-  exchange-a-adapter:
-    <<: *adapter
-    container_name: exchange-a-adapter
+  exchange-adapter:
+    image: ${EXCHANGE_ADAPTER_IMAGE:-exchange-adapter:dev}
+    build:
+      context: ../..
+      dockerfile: Dockerfile.adapter-with-plugins
+    container_name: ${EXCHANGE_PREFIX:-exchange-a}-adapter
+    restart: unless-stopped
     environment:
-      CONFIG_FILE: /app/config/exchange-a.yaml
-      VAULT_ROLE_ID: exchange-a-adapter
-      VAULT_SECRET_ID: exchange-a-adapter-local-secret
+      CONFIG_FILE: /app/config/${EXCHANGE_PREFIX:-exchange-a}.yaml
+      VAULT_ROLE_ID: ${EXCHANGE_PREFIX:-exchange-a}-adapter
+      VAULT_SECRET_ID: ${EXCHANGE_PREFIX:-exchange-a}-adapter-local-secret
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
       SSL_CERT_FILE: /tls/ca/ca.crt
+      # Sync (R1.4): the exchange-adapter service user's key for this stack's
+      # signals-search (--profile search). Until it is set, signals-search
+      # refuses the sync's publish and answers (401); nothing is copied.
+      SIGNALS_SEARCH_API_KEY: ${EXCHANGE_SIGNALS_SEARCH_API_KEY:-not-set}
     volumes:
       - ./config:/app/config:ro
       - exchange-tls:/tls:ro
+    networks: [default, exchanges]
+    ports:
+      - "${EXCHANGE_PORT:-8092}:8081"
     depends_on:
-      <<: *adapter-depends
+      exchange-keygen:
+        condition: service_completed_successfully
+      exchange-certs:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      exchange-stub-upstream:
+        condition: service_started
       exchange-registry:
         condition: service_started
-    ports:
-      - "${EXCHANGE_A_PORT:-8092}:8081"
 
-  # Test peer: docker compose ... --profile exchange-peer up -d
-  exchange-b-adapter:
-    <<: *adapter
-    profiles: ["exchange-peer"]
-    container_name: exchange-b-adapter
+  # Front door: the published documents and /discover, over TLS, on the
+  # exchange id. Other exchanges reach it by that name on the shared network.
+  exchange-edge:
+    image: nginx:1.27-alpine
+    container_name: ${EXCHANGE_PREFIX:-exchange-a}-edge
+    restart: unless-stopped
     environment:
-      CONFIG_FILE: /app/config/exchange-b.yaml
-      VAULT_ROLE_ID: exchange-b-adapter
-      VAULT_SECRET_ID: exchange-b-adapter-local-secret
-      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
-      SSL_CERT_FILE: /tls/ca/ca.crt
-    volumes:
-      - ./config:/app/config:ro
-      - exchange-tls:/tls:ro
-    depends_on:
-      <<: *adapter-depends
-      exchange-b-registry:
-        condition: service_started
-    ports:
-      - "${EXCHANGE_B_PORT:-8093}:8081"
-
-  # Front doors: the published documents and /discover, over TLS, on the
-  # exchange id. Other exchanges reach them by that name (network alias).
-  exchange-a-edge:
-    <<: *edge
-    container_name: exchange-a-edge
-    environment:
-      EXCHANGE_ID: exchange-a.local
+      EXCHANGE_ID: ${EXCHANGE_ID:-exchange-a.local}
       DESCRIPTOR_PATH: /.well-known/exchange
       DESCRIPTOR_FILE: exchange
-      ADAPTER_UPSTREAM: exchange-a-adapter:8081
-      TLS_DIR: /tls/exchange-a.local/tls
+      ADAPTER_UPSTREAM: ${EXCHANGE_PREFIX:-exchange-a}-adapter:8081
+      TLS_DIR: /tls/${EXCHANGE_ID:-exchange-a.local}/tls
     volumes:
       - ./edge/server.conf.template:/etc/nginx/templates/default.conf.template:ro
       - ./edge/headers.inc:/etc/nginx/federation/headers.inc:ro
       - exchange-tls:/tls:ro
-      - exchange-a-well-known:/srv/pub:ro
-      - ./mappings/exchange-a.local:/srv/mappings:ro
+      - exchange-well-known:/srv/pub:ro
+      - ./mappings/${EXCHANGE_ID:-exchange-a.local}:/srv/mappings:ro
     networks:
       default:
-        aliases: [exchange-a.local]
+      exchanges:
+        aliases: ["${EXCHANGE_ID:-exchange-a.local}"]
     ports:
-      - "${EXCHANGE_A_EDGE_PORT:-8443}:443"
+      - "${EXCHANGE_EDGE_PORT:-8443}:443"
     depends_on:
       exchange-certs:
         condition: service_completed_successfully
-      exchange-a-adapter:
+      exchange-adapter:
         condition: service_started
 
-  exchange-b-edge:
-    <<: *edge
-    profiles: ["exchange-peer"]
-    container_name: exchange-b-edge
+  # handshake.py for this exchange.
+  exchange-handshake:
+    image: exchange-federation:dev
+    build:
+      context: ./federation
+    profiles: ["tools"]
+    container_name: ${EXCHANGE_PREFIX:-exchange-a}-handshake
     environment:
-      EXCHANGE_ID: exchange-b.local
-      DESCRIPTOR_PATH: /.well-known/exchange
-      DESCRIPTOR_FILE: exchange
-      ADAPTER_UPSTREAM: exchange-b-adapter:8081
-      TLS_DIR: /tls/exchange-b.local/tls
-    volumes:
-      - ./edge/server.conf.template:/etc/nginx/templates/default.conf.template:ro
-      - ./edge/headers.inc:/etc/nginx/federation/headers.inc:ro
-      - exchange-tls:/tls:ro
-      - exchange-b-well-known:/srv/pub:ro
-      - ./mappings/exchange-b.local:/srv/mappings:ro
-    networks:
-      default:
-        aliases: [exchange-b.local]
-    ports:
-      - "${EXCHANGE_B_EDGE_PORT:-8444}:443"
-    depends_on:
-      exchange-certs:
-        condition: service_completed_successfully
-      exchange-b-adapter:
-        condition: service_started
-
-  # handshake.py for exchange A and for exchange B.
-  exchange-a-handshake:
-    <<: *handshake
-    container_name: exchange-a-handshake
-    environment:
-      <<: *handshake-env
-      EXCHANGE_ID: exchange-a.local
-      HANDSHAKE_NETWORK_ID: exchange-a.local
-      EXCHANGE_NAME: Exchange A
+      EXCHANGE_ID: ${EXCHANGE_ID:-exchange-a.local}
+      HANDSHAKE_NETWORK_ID: ${EXCHANGE_ID:-exchange-a.local}
+      EXCHANGE_NAME: ${EXCHANGE_NAME:-Exchange A}
+      HANDSHAKE_DESCRIPTOR_PATH: /.well-known/exchange
+      HANDSHAKE_OPERATING_PROFILE: BlueDots/v0.1
       REGISTRY_URL: http://exchange-registry:8081
-      HANDSHAKE_LOG: /var/log/exchange/handshake-a.log
-      # With signals-search running (--profile search): http://signals-search-api:3100
-      # and the exchange-adapter service user's API key. Unset: the purge goes to the stub.
-      SIGNALS_SEARCH_URL: ${EXCHANGE_A_SIGNALS_SEARCH_URL:-http://exchange-stub-upstream:8080}
-      SIGNALS_SEARCH_API_KEY: ${EXCHANGE_A_SIGNALS_SEARCH_API_KEY:-}
+      VAULT_ADDR: http://exchange-vault:8200
+      VAULT_PATH: secret/data/keys
+      VAULT_ROLE_ID: exchange-keygen
+      VAULT_SECRET_ID: exchange-keygen-local-secret
+      WELL_KNOWN_OUT: /srv/pub
+      SSL_CERT_FILE: /tls/ca/ca.crt
+      HANDSHAKE_LOG: /var/log/exchange/handshake.log
+      # Where register and publish read the item schemas this exchange serves.
+      SIGNALS_API_URL: http://signals-api:2742
+      # Purge target. With signals-search running (--profile search):
+      # http://signals-search-api:3100 and the exchange-adapter service user's
+      # API key. Unset: the purge goes to the stub.
+      SIGNALS_SEARCH_URL: ${EXCHANGE_SIGNALS_SEARCH_URL:-http://exchange-stub-upstream:8080}
+      SIGNALS_SEARCH_API_KEY: ${EXCHANGE_SIGNALS_SEARCH_API_KEY:-}
     volumes:
       - exchange-tls:/tls:ro
-      - exchange-a-well-known:/srv/pub
+      - exchange-well-known:/srv/pub
       - exchange-handshake-log:/var/log/exchange
+    networks: [default, exchanges]
 
-  exchange-b-handshake:
-    <<: *handshake
-    container_name: exchange-b-handshake
-    environment:
-      <<: *handshake-env
-      EXCHANGE_ID: exchange-b.local
-      HANDSHAKE_NETWORK_ID: exchange-b.local
-      EXCHANGE_NAME: Exchange B
-      REGISTRY_URL: http://exchange-b-registry:8081
-      HANDSHAKE_LOG: /var/log/exchange/handshake-b.log
-    volumes:
-      - exchange-tls:/tls:ro
-      - exchange-b-well-known:/srv/pub
-      - exchange-handshake-log:/var/log/exchange
+networks:
+  exchanges:
+    name: bluedots-exchanges
+    external: true
 
 volumes:
   exchange-tls:
-  exchange-a-well-known:
-  exchange-b-well-known:
+    name: bluedots-exchange-tls
+    external: true
+  exchange-well-known:
   exchange-handshake-log:

@@ -1,8 +1,0 @@
-# A verified discover is forwarded to the stub upstream (R1.1).
-routingRules:
-  - version: "2.0.0"
-    targetType: "url"
-    target:
-      url: "http://exchange-stub-upstream:8080"
-    endpoints:
-      - discover

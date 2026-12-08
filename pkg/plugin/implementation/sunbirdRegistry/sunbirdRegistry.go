@@ -243,17 +243,18 @@ type federationRole struct {
 	Requester *federationDirection `json:"requester"`
 }
 
-// federationDirection is one agreed direction. Only the packs are read here;
-// the rest of the record is for whoever admitted the network.
+// federationDirection is one agreed direction. The packs, and on a source the
+// mappings, are read here; the rest of the record is for whoever admitted the network.
 type federationDirection struct {
-	SchemaPacks []string `json:"schemaPacks"`
+	SchemaPacks    []string              `json:"schemaPacks"`
+	SchemaMappings []model.SchemaMapping `json:"schemaMappings"`
 }
 
 func (d *federationDirection) agreed() *model.FederationDirection {
 	if d == nil {
 		return nil
 	}
-	return &model.FederationDirection{SchemaPacks: d.SchemaPacks}
+	return &model.FederationDirection{SchemaPacks: d.SchemaPacks, SchemaMappings: d.SchemaMappings}
 }
 
 // agreed is what this record says we agreed, in the shape the rest of the

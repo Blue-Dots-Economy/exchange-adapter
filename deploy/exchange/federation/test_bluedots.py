@@ -137,5 +137,35 @@ class Schemas(unittest.TestCase):
             bluedots._http_json = real
 
 
+class Http(unittest.TestCase):
+    """A JSON content type goes only with a body: signals-search refuses an
+    empty body declared as JSON, so a purge (DELETE) sent one got a 400."""
+
+    def sent_headers(self, body):
+        seen = {}
+
+        class Answer:
+            status = 200
+            def read(self): return b"{}"
+            def __enter__(self): return self
+            def __exit__(self, *_): return False
+
+        def fake_urlopen(request, timeout):
+            seen.update({k.lower(): v for k, v in request.header_items()})
+            return Answer()
+
+        with unittest.mock.patch.object(bluedots.urllib.request, "urlopen", fake_urlopen):
+            bluedots._http_json("DELETE" if body is None else "POST", "http://s/x", body, {"x-api-key": "k"})
+        return seen
+
+    def test_no_body_sends_no_content_type(self):
+        headers = self.sent_headers(None)
+        self.assertNotIn("content-type", headers)
+        self.assertEqual(headers.get("x-api-key"), "k")
+
+    def test_a_body_is_sent_as_json(self):
+        self.assertEqual(self.sent_headers({"a": 1}).get("content-type"), "application/json")
+
+
 if __name__ == "__main__":
     unittest.main()

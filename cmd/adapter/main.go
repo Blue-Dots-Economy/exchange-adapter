@@ -36,6 +36,9 @@ type ApplicationPlugins struct {
 	Cache     *plugin.Config `yaml:"cache,omitempty"`
 	Registry  *plugin.Config `yaml:"registry,omitempty"`
 	Crawler   *plugin.Config `yaml:"crawler,omitempty"`
+	// KeyManager, when set, is handed to the Crawler so it signs with this
+	// deployment's keyset (signingKeyFrom: keyManager) instead of a key in config.
+	KeyManager *plugin.Config `yaml:"keyManager,omitempty"`
 }
 
 // Config struct holds all configurations.
@@ -178,6 +181,17 @@ func initCrawler(ctx context.Context, mgr *plugin.Manager, cfg ApplicationPlugin
 	crawler, err := mgr.Crawler(ctx, registry, cfg.Crawler)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load Crawler plugin (%s): %w", cfg.Crawler.ID, err)
+	}
+	if cfg.KeyManager != nil {
+		km, err := mgr.KeyManager(ctx, registry, cfg.KeyManager)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to load KeyManager plugin (%s) for the crawler: %w", cfg.KeyManager.ID, err)
+		}
+		keyed, ok := crawler.(definition.CrawlerKeys)
+		if !ok {
+			return nil, nil, fmt.Errorf("crawler plugin %s cannot sign with a key manager", cfg.Crawler.ID)
+		}
+		keyed.UseKeyManager(km)
 	}
 	if err := crawler.Start(ctx); err != nil {
 		return nil, nil, fmt.Errorf("failed to start Crawler plugin (%s): %w", cfg.Crawler.ID, err)

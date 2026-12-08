@@ -52,6 +52,8 @@ func NewHandler(ctx context.Context, crawler definition.Crawler, cfg *handler.Co
 
 	trigger := newTriggerHandler(crawler)
 	status := newStatusHandler(crawler, cfg)
+	syncer, _ := crawler.(syncNower)
+	syncNow := newSyncHandler(syncer)
 
 	log.Debugf(ctx, "catalogCrawl handler %s initialized", moduleName)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -61,6 +63,8 @@ func NewHandler(ctx context.Context, crawler definition.Crawler, cfg *handler.Co
 			trigger.ServeHTTP(w, r)
 		case "status":
 			status.ServeHTTP(w, r)
+		case "sync":
+			syncNow.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
