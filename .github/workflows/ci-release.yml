@@ -24,10 +24,12 @@ on:
       - "[0-9]+.[0-9]+.[0-9]+-*"
       - "v[0-9]+.[0-9]+.[0-9]+"
       - "v[0-9]+.[0-9]+.[0-9]+-*"
-    # Blue Dots: every push to the exchange branch publishes an image too, for
-    # the test cluster. Branch builds are tagged sha-<short> and the branch
-    # name, never a version or :latest -- see Publish Artifact below.
+    # Blue Dots: pushes to these branches publish an image too, for the test
+    # cluster. Branch builds are tagged sha-<short> and the branch name, never
+    # a version or :latest -- see Publish Artifact below.
     branches:
+      - main
+      - develop
       - bluedots-exchange
   # A manual build of any branch, same tags as a branch push. The Run workflow
   # button appears once this trigger is also on the default branch.
