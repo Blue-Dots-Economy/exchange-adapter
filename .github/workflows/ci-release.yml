@@ -24,6 +24,14 @@ on:
       - "[0-9]+.[0-9]+.[0-9]+-*"
       - "v[0-9]+.[0-9]+.[0-9]+"
       - "v[0-9]+.[0-9]+.[0-9]+-*"
+    # Blue Dots: every push to the exchange branch publishes an image too, for
+    # the test cluster. Branch builds are tagged sha-<short> and the branch
+    # name, never a version or :latest -- see Publish Artifact below.
+    branches:
+      - bluedots-exchange
+  # A manual build of any branch, same tags as a branch push. The Run workflow
+  # button appears once this trigger is also on the default branch.
+  workflow_dispatch:
 
 # Least privilege at the workflow level; both jobs add packages: write for the
 # push to ghcr.io.
@@ -128,4 +136,22 @@ jobs:
       # Binds the tag — and :latest, for a plain vX.Y.Z — to the digests the
       # build legs pushed, then inspects the result so the log shows which
       # platforms the published tag actually resolves to.
-      - run: make image-publish
+      - name: Publish release tag
+        if: github.ref_type == 'tag'
+        run: make image-publish
+      # Branch builds skip `make image-publish`: its tag comes from git
+      # describe, and with no tag reachable that is a bare short sha, which it
+      # would also publish as :latest. sha-<short> plus the branch name instead,
+      # the scheme signals-dpg's branch images use.
+      - name: Publish branch build
+        if: github.ref_type == 'branch'
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          repo="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          sha_tag="sha-${GITHUB_SHA::7}"
+          branch_tag="${REF_NAME//\//-}"
+          docker buildx imagetools create -t "$repo:$sha_tag" -t "$repo:$branch_tag" \
+            $(for d in digest-*.txt; do echo "$repo@$(cat "$d")"; done)
+          docker buildx imagetools inspect "$repo:$sha_tag"
