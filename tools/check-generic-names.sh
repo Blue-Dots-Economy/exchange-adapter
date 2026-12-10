@@ -23,9 +23,8 @@ fail() {
 # files copied from OpenAgriNet (deploy/exchange/federation, the registry
 # schemas; see federation/SOURCE), whose internal names stay as copied.
 # Allowed: Go import paths (the module path is upstream's), names the copied
-# tools and the adapter read (becknConstants, OAN_CA_DIR), and the Beckn v2
-# message format named in the operating profile.
-allowed='becknConstants:|"github\.com/beckn-one/beckn-onix/|OAN_CA_DIR=|HANDSHAKE_OPERATING_PROFILE: BlueDots/v[0-9.]+,Beckn/v2$'
+# tools and the adapter read (becknConstants, OAN_CA_DIR).
+allowed='becknConstants:|"github\.com/beckn-one/beckn-onix/|OAN_CA_DIR='
 for path in config/exchange-*.yaml deploy/exchange; do
 	[ -e "$path" ] || continue
 	if grep -rnIiE --exclude-dir=federation --exclude-dir=schemas "$names" "$path" | grep -vE "$allowed"; then
