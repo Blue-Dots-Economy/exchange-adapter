@@ -639,8 +639,8 @@ func TestThePageIsAskedForInTheSignedBody(t *testing.T) {
 	if page["offset"] != float64(40) {
 		t.Errorf("pagination.offset = %v, want 40", page["offset"])
 	}
-	if scope, _ := message["scope"].(map[string]any); scope["purpose"] != "sync" {
-		t.Errorf("scope = %v, want purpose sync", message["scope"])
+	if _, sent := message["scope"]; sent {
+		t.Errorf("scope = %v, want none: the receiver's Adapter key makes it a sync", message["scope"])
 	}
 	if _, old := message["limit"]; old {
 		t.Error("limit is also sent at message level; signals-search reads only pagination")

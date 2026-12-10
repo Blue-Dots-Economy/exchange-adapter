@@ -167,7 +167,7 @@ sequenceDiagram
     CA->>EB: signed discover: one schemaContext, pagination
     EB->>RB: /exchange/v1/receiver/discover
     RB->>RB: validateSign, checkCrossNetworkRequester
-    RB->>SB: POST /v1/discover, scope.purpose sync
+    RB->>SB: POST /v2/discover, Adapter key (sync)
     SB-->>RB: items, meta
     RB-->>CA: signed on_discover: items, meta
     CA->>CA: mapping, when the agreement names one
@@ -178,7 +178,7 @@ sequenceDiagram
 
 | Part | Where |
 |---|---|
-| Message between exchanges | The signals-search sync request and response inside a signed Beckn `context`: A sends `message: {intent, pagination: {limit, offset}, scope: {purpose: sync}}`; B answers signals-search's `message: {items[], meta}` unchanged |
+| Message between exchanges | The signals-search sync request and response inside a signed Beckn `context`: A sends `message: {intent, pagination: {limit, offset}}`; B calls signals-search `/v2/discover` with its Adapter key, which makes it a sync, and answers signals-search's `message: {items[], meta}` unchanged |
 | B's answer | Step `exchangeSync` in the receiver. The item type comes from the one pack in `schemaContext`, which `checkCrossNetworkRequester` has checked against A's agreement, never from the message. |
 | A's copy | One run per exchange and pack (`syncRunId`). Records are kept for the source's `projectionTtl`. `complete: true` after a clean walk deletes what B no longer returns; a walk, publish or mapping file that fails sends no `complete`, so nothing is deleted. |
 | Mapping | `required`, then `response`, of the agreed mapping file on `{"record": …}`; the result gives `item_state` and `item_locations`. A record that fails is skipped and counted. |

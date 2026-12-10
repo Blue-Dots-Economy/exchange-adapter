@@ -176,7 +176,7 @@ check -run TestExpectation EXPECT=ACK WAIT_SECONDS=90
 if [ -n "${EXCHANGE_A_SIGNALS_SEARCH_API_KEY:-}" ] && [ -n "${EXCHANGE_A_SIGNALS_SEARCH_URL:-}" ] &&
 	[ "$(docker inspect -f '{{.State.Running}}' signals-search-api 2>/dev/null)" = true ]; then
 	step "remove B on A: B's copies deleted from A's signals-search"
-	copies() { sql signals-postgres "SELECT count(*) FROM exchange_items WHERE exchange_id = '$b'"; }
+	copies() { sql signals-postgres "SELECT count(*) FROM items WHERE item_network = '$b'"; }
 	curl -sf -X POST "http://localhost:${SEARCH_API_PORT:-3100}/v1/publish" \
 		-H "x-api-key: $EXCHANGE_A_SIGNALS_SEARCH_API_KEY" -H 'content-type: application/json' -d '{
 		"sourceExchangeId": "'"$b"'", "syncRunId": "5b0d0000-0000-4000-8000-000000000013", "ttlSeconds": 3600,
@@ -203,7 +203,7 @@ if [ "$(docker inspect -f '{{.State.Running}}' signals-search-api 2>/dev/null)" 
 	[ "$(adapter_key a)" != not-set ] && [ -n "$(adapter_key a)" ] &&
 	[ "$(adapter_key b)" != not-set ] && [ -n "$(adapter_key b)" ]; then
 	step "sync: B's live job postings copied to A's signals-search"
-	on_b=$(sql signals-b-postgres "SELECT count(*) FROM items WHERE item_domain = 'provider'
+	on_b=$(sql signals-b-postgres "SELECT count(*) FROM items WHERE item_network = 'blue_dot' AND item_domain = 'provider'
 		AND item_type = 'job_posting_1.0' AND lifecycle_status = 'live'")
 	if [ "$on_b" = 0 ]; then
 		echo "B holds no live job posting; create one in B's web app and run again to check the sync"
@@ -215,7 +215,7 @@ if [ "$(docker inspect -f '{{.State.Running}}' signals-search-api 2>/dev/null)" 
 		copies=""
 		for _ in $(seq 1 30); do
 			if docker logs --since "$since" exchange-a-adapter 2>&1 | grep -q "exchange synced"; then
-				copies=$(sql signals-postgres "SELECT count(*) FROM exchange_items WHERE exchange_id = '$b'
+				copies=$(sql signals-postgres "SELECT count(*) FROM items WHERE item_network = '$b'
 					AND item_type = 'job_posting_1.0'")
 				break
 			fi

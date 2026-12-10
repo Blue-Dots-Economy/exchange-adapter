@@ -5,7 +5,8 @@
 // the sender is known and the schema pack it names is one its agreement covers.
 // The message between exchanges is already a signals-search sync request, so
 // nothing is translated: the step builds signals-search's context from the
-// checked pack, forces the sync purpose, calls /v1/discover and returns
+// checked pack, calls /v2/discover with the Adapter's key (which makes
+// signals-search answer with this exchange's own shareable records) and returns
 // signals-search's message unchanged for signAck to sign.
 package exchangesync
 
@@ -29,8 +30,7 @@ import (
 const (
 	discoverAction   = "discover"
 	answerAction     = "on_discover"
-	syncPurpose      = "sync"
-	discoverPath     = "/v1/discover"
+	discoverPath     = "/v2/discover"
 	apiKeyHeader     = "x-api-key"
 	defaultTimeout   = 10 * time.Second
 	maxResponseBytes = 10 << 20
@@ -149,14 +149,14 @@ func scopeOf(schemaContext any) (model.ItemScope, error) {
 	return scope, nil
 }
 
-// searchBody is the signals-search sync request.
+// searchBody is the signals-search sync request. signals-search treats a
+// discover called with the Adapter's key as a sync, so no purpose is sent.
 func searchBody(messageID string, scope model.ItemScope, intent, pagination json.RawMessage) ([]byte, error) {
 	if strings.TrimSpace(messageID) == "" {
 		return nil, model.NewBadReqErr("", errors.New("context.messageId is missing"))
 	}
 	message := map[string]any{
 		"intent": json.RawMessage(`{}`),
-		"scope":  map[string]any{"purpose": syncPurpose},
 	}
 	if len(intent) > 0 && string(intent) != "null" {
 		message["intent"] = intent

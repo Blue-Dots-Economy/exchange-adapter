@@ -71,8 +71,8 @@ func TestASyncDiscoverIsAnsweredFromSignalsSearch(t *testing.T) {
 		t.Fatalf("Run() returned an unexpected error: %v", err)
 	}
 
-	if f.path != "/v1/discover" || f.key != "adapter-key" {
-		t.Errorf("called %s with key %q, want /v1/discover with the Adapter key", f.path, f.key)
+	if f.path != "/v2/discover" || f.key != "adapter-key" {
+		t.Errorf("called %s with key %q, want /v2/discover with the Adapter key", f.path, f.key)
 	}
 	sent := f.got["context"].(map[string]any)
 	want := map[string]any{"messageId": "m-1", "networkId": "blue_dot", "domain": "provider", "itemType": "job_posting_1.0"}
@@ -82,8 +82,8 @@ func TestASyncDiscoverIsAnsweredFromSignalsSearch(t *testing.T) {
 		}
 	}
 	message := f.got["message"].(map[string]any)
-	if scope := message["scope"].(map[string]any); scope["purpose"] != "sync" {
-		t.Errorf("scope.purpose = %v, want sync whatever the sender asked", scope["purpose"])
+	if _, sent := message["scope"]; sent {
+		t.Errorf("scope = %v, want none: the Adapter key makes it a sync", message["scope"])
 	}
 	if page := message["pagination"].(map[string]any); page["offset"] != float64(200) || page["limit"] != float64(100) {
 		t.Errorf("pagination = %v, want the sender's page", page)

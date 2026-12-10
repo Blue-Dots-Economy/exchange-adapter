@@ -31,8 +31,6 @@ const (
 	// How long a crawl's signature stays valid. The network rejects anything
 	// outside it, so a slow pass fails rather than replaying.
 	signatureWindow = 5 * time.Minute
-	// syncPurpose asks signals-search for the records another exchange may copy.
-	syncPurpose = "sync"
 )
 
 // discoverBody builds the discover we send to one network. We name both ends; the
@@ -60,15 +58,15 @@ func discoverBody(network model.AdmittedNetwork, ourNetworkID, intent string,
 		return nil, err
 	}
 
-	// The message is a signals-search sync request: the other exchange hands it
-	// to its own signals-search. In the body, not the query string: a signature
-	// does not cover a query string, so the page asked for would not be covered.
+	// The message is a signals-search discover request: the other exchange hands
+	// it to its own signals-search with its Adapter key, which makes it a sync.
+	// In the body, not the query string: a signature does not cover a query
+	// string, so the page asked for would not be covered.
 	return json.Marshal(map[string]any{
 		"context": beckn,
 		"message": map[string]any{
 			"intent":     asked,
 			"pagination": map[string]any{"limit": size, "offset": offset},
-			"scope":      map[string]any{"purpose": syncPurpose},
 		},
 	})
 }
