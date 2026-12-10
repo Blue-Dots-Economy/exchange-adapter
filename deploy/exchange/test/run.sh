@@ -231,4 +231,47 @@ if [ "$(docker inspect -f '{{.State.Running}}' signals-search-api 2>/dev/null)" 
 	fi
 fi
 
+# Masked records (R1.6): A's seeker profiles copied to B carry no phone or email,
+# a name or location only as its mask (e.g. R***, K***), and no location label, and no profile of an owner aged 18 or under,
+# or of unknown age, is copied. Only when A holds a live seeker profile (test
+# data: signals-dpg/local-setup/EXCHANGE_VERIFY.md step 22) and both
+# signals-searches run with their Adapter keys.
+seekers_on_a=$(sql signals-postgres "SELECT count(*) FROM items WHERE item_network = 'blue_dot'
+	AND item_domain = 'seeker' AND lifecycle_status = 'live'" 2>/dev/null || echo 0)
+if [ "${seekers_on_a:-0}" != 0 ] &&
+	[ "$(docker inspect -f '{{.State.Running}}' signals-b-search-api 2>/dev/null)" = true ] &&
+	[ "$(adapter_key a)" != not-set ] && [ -n "$(adapter_key a)" ] &&
+	[ "$(adapter_key b)" != not-set ] && [ -n "$(adapter_key b)" ]; then
+	step "masked records: A's seeker profiles copied to B without personal details"
+	since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	curl -sf -X POST "http://localhost:${EXCHANGE_B_PORT:-8093}/crawl/sync" \
+		-H 'content-type: application/json' -d '{"exchangeId":"'"$a"'"}' >/dev/null ||
+		{ echo "run.sh: B's adapter refused /crawl/sync" >&2; exit 1; }
+	for _ in $(seq 1 30); do
+		docker logs --since "$since" exchange-b-adapter 2>&1 | grep "exchange synced" | grep -q "seeker" && break
+		sleep 2
+	done
+	shared=$(sql signals-postgres "SELECT coalesce(string_agg(i.item_id::text, ',' ORDER BY i.item_id), '')
+		FROM items i JOIN \"user\" u ON u.id = i.created_by
+		WHERE i.item_network = 'blue_dot' AND i.item_domain = 'seeker' AND i.lifecycle_status = 'live'
+		AND u.age IS NOT NULL AND u.age > 18")
+	copied=$(sql signals-b-postgres "SELECT coalesce(string_agg(item_id::text, ',' ORDER BY item_id), '')
+		FROM items WHERE item_network = '$a' AND item_domain = 'seeker'")
+	leaks=$(sql signals-b-postgres "SELECT count(*) FROM items WHERE item_network = '$a' AND item_domain = 'seeker'
+		AND (item_state ?| array['email','phone','phone_number','mobile','mobile_number']
+		OR (item_state ? 'location' AND item_state->>'location' !~ '^.[*][*][*]$')
+		OR (item_state ? 'name' AND item_state->>'name' !~ '^.[*][*][*]$')
+		OR (item_state ? 'full_name' AND item_state->>'full_name' !~ '^.[*][*][*]$')
+		OR EXISTS (SELECT 1 FROM jsonb_array_elements(item_locations) l WHERE l ? 'label'))")
+	if [ "$copied" != "$shared" ]; then
+		echo "run.sh: B holds seeker copies [$copied], expected only A's adult profiles [$shared]" >&2
+		exit 1
+	fi
+	if [ "$leaks" != 0 ]; then
+		echo "run.sh: $leaks seeker copies on B carry a phone, email, raw name or location, or a location label" >&2
+		exit 1
+	fi
+	echo "B holds A's adult seeker profiles only, without personal details"
+fi
+
 step "all checks passed"
