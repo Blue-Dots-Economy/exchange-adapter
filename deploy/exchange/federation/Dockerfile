@@ -1,4 +1,6 @@
-# Runs handshake.py, the exchange's operator commands. Local only.
+# Runs handshake.py, the exchange's operator commands. Built locally by
+# docker-compose.yml, and published as <owner>/exchange-toolbox by ci-release.yml
+# for the exchange front door in bluedots-automation.
 FROM python:3.12-slim
 RUN pip install --no-cache-dir "cryptography>=42,<46"
 WORKDIR /app
