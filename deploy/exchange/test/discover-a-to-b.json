@@ -1,0 +1,18 @@
+{
+  "context": {
+    "action": "discover",
+    "version": "2.0.0",
+    "bapId": "exchange-a.local",
+    "bapUri": "https://exchange-a.local",
+    "bppId": "exchange-b.local",
+    "bppUri": "https://exchange-b.local",
+    "messageId": "manual-check-1",
+    "transactionId": "manual-check-1",
+    "timestamp": "2026-12-02T00:00:00Z",
+    "ttl": "PT30S",
+    "schemaContext": ["https://exchange-b.local/schemas/blue_dot/provider/job_posting_1.0/context.jsonld"]
+  },
+  "message": {
+    "intent": { "textSearch": "welder" }
+  }
+}

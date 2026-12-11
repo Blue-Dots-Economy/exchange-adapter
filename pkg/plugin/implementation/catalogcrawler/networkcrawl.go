@@ -55,23 +55,44 @@ type catalogSink interface {
 }
 
 type networkCrawl struct {
-	asker        networkAsker
-	sink         catalogSink
+	asker networkAsker
+	sink  catalogSink
+	// records, when set, takes each page to signals-search in place of sink.
+	records recordSink
+	// mapper converts records through an agreed mapping file.
+	mapper definition.Mapper
+	// caller is asker when it is the real one, so keys can be handed to it.
+	caller       *networkCaller
 	registry     networkRegistry
 	ourNetworkID string
 	intent       string
 	schedule     *dueEvery
 	log          *slog.Logger
 
+	// How often each exchange is synced: refreshBy[id], else refresh, never
+	// longer than half its projectionTtl. lastSynced is touched only inside a
+	// pass, and passes never overlap.
+	refresh    time.Duration
+	refreshBy  map[string]time.Duration
+	lastSynced map[string]time.Time
+
 	// inFlight keeps one pass at a time. A pass can outlast the tick that
 	// starts it, and it is what makes the schedule visible to the next tick.
 	inFlight sync.Mutex
 	running  bool
+	// nextGate is how soon the next pass may be due, worked out by a pass and
+	// applied to the schedule on release, under inFlight.
+	nextGate time.Duration
 }
 
-// run asks every network we read from and publishes what came back. A network that
-// fails is logged and skipped: one unreachable network must not stop the rest.
+// run asks every network that is due and publishes what came back. A network
+// that fails is logged and skipped: one unreachable network must not stop the rest.
 func (c *networkCrawl) run(ctx context.Context) error {
+	return c.pass(ctx, "")
+}
+
+// pass is one pass. With only set it syncs that exchange alone, due or not.
+func (c *networkCrawl) pass(ctx context.Context, only string) error {
 	start := time.Now()
 	networks, err := crawlableNetworks(ctx, c.registry, c.ourNetworkID, c.log)
 	if err != nil {
@@ -79,10 +100,18 @@ func (c *networkCrawl) run(ctx context.Context) error {
 		return err
 	}
 
-	warnIfRefreshOutpacesTtl(networks, c.schedule.every(), c.log)
+	c.nextGate = c.gate(networks)
+	matched := false
 
 	for _, network := range networks {
 		fetchedAt := time.Now()
+		if only != "" && !strings.EqualFold(network.ID, only) {
+			continue
+		}
+		if only == "" && !c.due(network, fetchedAt) {
+			continue
+		}
+		matched = true
 		if network.ProjectionTTL <= 0 {
 			c.log.ErrorContext(ctx, "catalogcrawler: a network permits no copy to be kept, not crawled",
 				"networkId", network.ID)
@@ -93,14 +122,30 @@ func (c *networkCrawl) run(ctx context.Context) error {
 				"networkId", network.ID)
 			continue
 		}
-		err := c.asker.discover(ctx, network, c.intent, func(page []json.RawMessage) error {
-			c.publishPage(ctx, network, fetchedAt, page)
-			return nil
-		})
-		if err != nil {
-			c.log.ErrorContext(ctx, "catalogcrawler: asking a network failed",
-				"networkId", network.ID, "error", err)
+		c.markSynced(network.ID, fetchedAt)
+		// One walk per pack: the other exchange answers one item type at a time.
+		for _, pack := range network.SourcePacks() {
+			if strings.TrimSpace(pack) == "" {
+				continue
+			}
+			if c.records != nil {
+				c.syncPack(ctx, network, strings.TrimSpace(pack))
+				continue
+			}
+			one := network.ForSourcePack(strings.TrimSpace(pack))
+			err := c.asker.discover(ctx, one, c.intent, func(page []json.RawMessage) error {
+				c.publishPage(ctx, one, fetchedAt, page)
+				return nil
+			})
+			if err != nil {
+				c.log.ErrorContext(ctx, "catalogcrawler: asking a network failed",
+					"networkId", network.ID, "schemaPack", pack, "error", err)
+			}
 		}
+	}
+	if only != "" && !matched {
+		c.log.ErrorContext(ctx, "catalogcrawler: asked to sync an exchange that is not an admitted source",
+			"networkId", only)
 	}
 	recordCrawl(ctx, start, operationNetworkCrawl, outcomeOK)
 	return nil
@@ -184,8 +229,11 @@ func newNetworkCrawlFrom(ctx context.Context, cfg federationConfig, registry def
 		networkID:  cfg.networkID,
 		signingKey: cfg.signingKey,
 		keyID:      cfg.keyID,
-		timeout:    cfg.timeout,
-		pageSize:   cfg.pageSize,
+		// The key manager arrives later, through UseKeyManager.
+		keysFromKeyManager: cfg.keysFromKeyManager,
+		requireMeta:        cfg.toSignalsSearch(),
+		timeout:            cfg.timeout,
+		pageSize:           cfg.pageSize,
 	}, log)
 	if err != nil {
 		return nil, err
@@ -193,12 +241,15 @@ func newNetworkCrawlFrom(ctx context.Context, cfg federationConfig, registry def
 
 	return &networkCrawl{
 		asker:        caller,
+		caller:       caller,
 		sink:         sink,
 		registry:     networks,
 		ourNetworkID: cfg.networkID,
 		intent:       cfg.intent,
-		schedule:     newDueEvery(cfg.refresh, time.Now),
+		schedule:     newDueEvery(shortestRefresh(cfg.refresh, cfg.refreshBy), time.Now),
 		log:          log,
+		refresh:      cfg.refresh,
+		refreshBy:    cfg.refreshBy,
 	}, nil
 }
 
@@ -237,7 +288,22 @@ func (c *networkCrawl) claim() (mine, busy bool) {
 func (c *networkCrawl) release() {
 	c.inFlight.Lock()
 	c.running = false
+	if c.schedule != nil && c.nextGate > 0 {
+		c.schedule.interval = c.nextGate
+	}
 	c.inFlight.Unlock()
+}
+
+// claimNow takes the pass for an on-demand sync, schedule or not. False when a
+// pass is already running.
+func (c *networkCrawl) claimNow() bool {
+	c.inFlight.Lock()
+	defer c.inFlight.Unlock()
+	if c.running {
+		return false
+	}
+	c.running = true
+	return true
 }
 
 // networkRegistry is what we need from a registry plugin here.
@@ -275,17 +341,6 @@ func crawlableNetworks(ctx context.Context, registry networkRegistry, ourNetwork
 	log.InfoContext(ctx, "catalogcrawler: networks resolved",
 		"crawlable", len(networks), "admitted", len(admitted))
 	return networks, nil
-}
-
-// warnIfRefreshOutpacesTtl reports a network whose copy expires before the
-// crawl that would renew it, so its catalogs come and go rather than stay.
-func warnIfRefreshOutpacesTtl(networks []model.AdmittedNetwork, refresh time.Duration, log *slog.Logger) {
-	for _, network := range networks {
-		if network.ProjectionTTL > 0 && refresh >= network.ProjectionTTL {
-			log.Warn("catalogcrawler: a network is asked no more often than it lets us keep a copy",
-				"networkId", network.ID, "refresh", refresh, "projectionTtl", network.ProjectionTTL)
-		}
-	}
 }
 
 // recordCrawl emits the shared duration and error counters. Anything but

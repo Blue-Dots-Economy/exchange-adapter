@@ -215,7 +215,7 @@ func answerCatalogs(count int) http.HandlerFunc {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"context": map[string]any{"action": "on_discover"},
-			"message": map[string]any{"catalogs": catalogs},
+			"message": map[string]any{"items": catalogs},
 		})
 	}
 }
@@ -381,7 +381,7 @@ func (n *pagedNetwork) handler() http.HandlerFunc {
 			}
 		}
 		if n.noPage {
-			fmt.Fprintf(w, `{"context":{"action":"on_discover"},"message":{"catalogs":[%s]}}`,
+			fmt.Fprintf(w, `{"context":{"action":"on_discover"},"message":{"items":[%s]}}`,
 				strings.Join(ids, ","))
 			return
 		}
@@ -389,8 +389,8 @@ func (n *pagedNetwork) handler() http.HandlerFunc {
 		if n.stuck {
 			echoed = 0
 		}
-		fmt.Fprintf(w, `{"context":{"action":"on_discover"},"message":{"catalogs":[%s],`+
-			`"pagination":{"limit":%d,"offset":%d,"total":%d}}}`,
+		fmt.Fprintf(w, `{"context":{"action":"on_discover"},"message":{"items":[%s],`+
+			`"meta":{"limit":%d,"offset":%d,"total":%d}}}`,
 			strings.Join(ids, ","), limit, echoed, n.total)
 	}
 }
@@ -399,14 +399,16 @@ func (n *pagedNetwork) handler() http.HandlerFunc {
 func pageAsked(r *http.Request) (limit, offset int) {
 	var body struct {
 		Message struct {
-			Limit  int `json:"limit"`
-			Offset int `json:"offset"`
+			Pagination struct {
+				Limit  int `json:"limit"`
+				Offset int `json:"offset"`
+			} `json:"pagination"`
 		} `json:"message"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		return 20, 0
 	}
-	return body.Message.Limit, body.Message.Offset
+	return body.Message.Pagination.Limit, body.Message.Pagination.Offset
 }
 
 func pagedCaller(t *testing.T, n *pagedNetwork, pageSize int) (*networkCaller, string) {
@@ -630,11 +632,18 @@ func TestThePageIsAskedForInTheSignedBody(t *testing.T) {
 		t.Fatalf("discoverBody: %v", err)
 	}
 	message := decodeBody(t, body)["message"].(map[string]any)
-	if message["limit"] != float64(80) {
-		t.Errorf("limit = %v, want 80", message["limit"])
+	page, _ := message["pagination"].(map[string]any)
+	if page["limit"] != float64(80) {
+		t.Errorf("pagination.limit = %v, want 80", page["limit"])
 	}
-	if message["offset"] != float64(40) {
-		t.Errorf("offset = %v, want 40", message["offset"])
+	if page["offset"] != float64(40) {
+		t.Errorf("pagination.offset = %v, want 40", page["offset"])
+	}
+	if _, sent := message["scope"]; sent {
+		t.Errorf("scope = %v, want none: the receiver's Adapter key makes it a sync", message["scope"])
+	}
+	if _, old := message["limit"]; old {
+		t.Error("limit is also sent at message level; signals-search reads only pagination")
 	}
 }
 
@@ -643,8 +652,8 @@ func TestTheFirstPageSaysOffsetZeroRatherThanOmittingIt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("discoverBody: %v", err)
 	}
-	message := decodeBody(t, body)["message"].(map[string]any)
-	if _, named := message["offset"]; !named {
+	page, _ := decodeBody(t, body)["message"].(map[string]any)["pagination"].(map[string]any)
+	if _, named := page["offset"]; !named {
 		t.Error("offset was omitted, and absent falls back to the query string we no longer send")
 	}
 }
@@ -699,11 +708,25 @@ func TestANetworkStuckOnOnePageIsNotWalkedForever(t *testing.T) {
 	t.Parallel()
 
 	n := &pagedNetwork{total: 100, stuck: true}
-	if _, err := fetchAll(t, n, 10); err != nil {
-		t.Fatalf("discover() returned an unexpected error: %v", err)
+	if _, err := fetchAll(t, n, 10); !errors.Is(err, errWalkStalled) {
+		t.Fatalf("discover() = %v, want errWalkStalled -- a stalled walk is not a finished one", err)
 	}
 	// Two: the second page is what shows the offset did not move.
 	if len(n.asked) != 2 {
 		t.Errorf("asked %d times, want 2 -- a network that never advances must not be walked forever", len(n.asked))
+	}
+}
+
+func TestASyncRefusesAnAnswerWithoutMeta(t *testing.T) {
+	t.Parallel()
+
+	caller, url := testCaller(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"message":{"ack":{"status":"ACK"}}}`))
+	})
+	caller.cfg.requireMeta = true
+	network := targetNetwork()
+	network.DiscoveryURL = url
+	if _, err := collectDiscover(caller, network); err == nil {
+		t.Fatal("an ACK was read as an empty last page, which would let the sync delete every copy")
 	}
 }

@@ -359,7 +359,7 @@ plugins:
     config:
       addr: redis:6379
   crawler:
-    id: catalogcrawler
+    id: crawler
     config:
       dbDsn: "postgres://user:pass@localhost:5432/catalogcrawler"
       networks: "example.network.production"

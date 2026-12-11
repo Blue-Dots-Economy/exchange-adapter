@@ -1,0 +1,122 @@
+# Local exchange A (exchange-a.local). Generated alongside exchange-b.yaml; keep the two in step.
+appName: "bluedots-exchange-adapter"
+serviceName: "bluedots-exchange-adapter"
+log:
+  level: info
+  destinations:
+    - type: stdout
+  contextKeys:
+    - transaction_id
+    - message_id
+    - subscriber_id
+    - module_id
+http:
+  port: 8081
+  timeout:
+    read: 30
+    write: 30
+    idle: 30
+pluginManager:
+  root: /app/plugins
+  becknConstants:
+    disableRemoteRefresh: true
+plugins:
+  otelsetup:
+    id: otelsetup
+    config:
+      serviceName: "bluedots-exchange-adapter"
+      metricNamePrefix: "exchange"
+  # Shared with the modules below through the anchors.
+  registry: &registry
+    id: sunbirdRegistry
+    config:
+      url: http://exchange-registry:8081/api/v1
+      cacheTTL: 60s
+  keyManager: &keyManager
+    id: keymanager
+    config:
+      vaultAddr: http://exchange-vault:8200
+      kvVersion: v2
+      vaultPath: secret/data/keys
+  # Sync job (R1.4): copies each admitted source exchange's records into this
+  # exchange's signals-search. Signs with the keyset in Vault.
+  crawler:
+    id: crawler
+    config:
+      participantId: exchange-a.local
+      federationEnabled: "true"
+      signingKeyFrom: keyManager
+      federationSink: signalsSearch
+      signalsSearchUrl: http://signals-search-api:3100
+      signalsSearchApiKeyEnv: SIGNALS_SEARCH_API_KEY
+      federationRefreshSeconds: "900"
+      federationPageSize: "100"
+modules:
+  # Accepts signed calls from other exchanges.
+  - name: exchangeReceiver
+    path: /exchange/v1/receiver/
+    handler:
+      type: std
+      role: bpp
+      subscriberId: exchange-a.local
+      plugins:
+        registry: *registry
+        keyManager: *keyManager
+        cache: &cache
+          id: cache
+          config:
+            addr: redis:6379
+        signValidator: &signValidator
+          id: signvalidator
+          config:
+            clockSkewToleranceSeconds: "5"
+        signer: &signer
+          id: signer
+        # Answers a sync discover from this exchange's signals-search (R1.4).
+        steps:
+          - id: exchangeSync
+            config:
+              signalsSearchUrl: http://signals-search-api:3100
+              signalsSearchApiKeyEnv: SIGNALS_SEARCH_API_KEY
+        middleware:
+          - id: reqpreprocessor
+            config:
+              contextKeys: transaction_id,message_id
+              role: bpp
+      steps:
+        - validateSign
+        - checkCrossNetworkRequester
+        - exchangeSync
+        - signAck
+  # Signs and sends a call to another exchange. Internal only.
+  - name: exchangeCaller
+    path: /exchange/v1/caller/
+    handler:
+      type: std
+      role: bap
+      subscriberId: exchange-a.local
+      plugins:
+        registry: *registry
+        keyManager: *keyManager
+        cache: *cache
+        signValidator: *signValidator
+        signer: *signer
+        router:
+          id: router
+          config:
+            routingConfig: /app/config/routing/exchange-a-caller.yaml
+        middleware:
+          - id: reqpreprocessor
+            config:
+              contextKeys: transaction_id,message_id
+              role: bap
+      steps:
+        - addRoute
+        - sign
+        - validateAckSign
+  # Internal: run a sync now (POST /crawl/sync {"exchangeId": "…"}). Not on the
+  # front door, so other exchanges cannot reach it.
+  - name: crawl
+    path: /crawl/
+    handler:
+      type: catalogCrawl

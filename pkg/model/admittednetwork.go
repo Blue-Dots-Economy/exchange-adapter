@@ -34,6 +34,18 @@ type AdmittedNetwork struct {
 // agreement covers: for a source what we take, for a requester what they may ask.
 type FederationDirection struct {
 	SchemaPacks []string `json:"schema_packs,omitempty"`
+
+	// SchemaMappings, on a source, say how a pack of theirs is stored as one of
+	// ours. A pack with no entry is stored under the item type of the same name.
+	SchemaMappings []SchemaMapping `json:"schema_mappings,omitempty"`
+}
+
+// SchemaMapping is one agreed conversion: their pack, stored as our pack MapTo,
+// through the mapping file at Mapping when there is one.
+type SchemaMapping struct {
+	SchemaPack string `json:"schemaPack"`
+	MapTo      string `json:"mapTo"`
+	Mapping    string `json:"mapping,omitempty"`
 }
 
 // Agreed reports whether this is a network we admitted at all. False is an
@@ -62,6 +74,30 @@ func (a Agreement) Directions() []string {
 		agreed = append(agreed, "requester")
 	}
 	return agreed
+}
+
+// ForSourcePack is this network narrowed to one of the packs we take from it,
+// so a discover names that pack alone. The network itself is left as it was.
+func (n AdmittedNetwork) ForSourcePack(pack string) AdmittedNetwork {
+	narrowed := &FederationDirection{SchemaPacks: []string{pack}}
+	if m, ok := n.MappingFor(pack); ok {
+		narrowed.SchemaMappings = []SchemaMapping{m}
+	}
+	n.Source = narrowed
+	return n
+}
+
+// MappingFor is the agreed mapping for one of the packs we take, if any.
+func (a Agreement) MappingFor(pack string) (SchemaMapping, bool) {
+	if a.Source == nil {
+		return SchemaMapping{}, false
+	}
+	for _, m := range a.Source.SchemaMappings {
+		if strings.TrimSpace(m.SchemaPack) == strings.TrimSpace(pack) {
+			return m, true
+		}
+	}
+	return SchemaMapping{}, false
 }
 
 // SourceContexts is what we take, as the context documents a discover names.

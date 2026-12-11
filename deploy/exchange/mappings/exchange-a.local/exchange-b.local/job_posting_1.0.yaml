@@ -1,0 +1,11 @@
+# Exchange B's job_posting_1.0 stored as exchange A's job_posting_1.0 (R1.2 H22,
+# R1.4 S6). Both serve the same schema, so the fields pass through unchanged.
+# Input: {"record": <B's record>}. Output: item_state and item_locations.
+required:
+  - check: "$exists(record.item_state)"
+    message: "a job posting needs item_state"
+response: |
+  {
+    "item_state": record.item_state,
+    "item_locations": record.item_locations
+  }

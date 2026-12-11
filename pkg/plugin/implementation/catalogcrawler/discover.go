@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/beckn-one/beckn-onix/pkg/model"
+	"github.com/beckn-one/beckn-onix/pkg/plugin/definition"
 	"github.com/beckn-one/beckn-onix/pkg/plugin/implementation/signer"
 	"github.com/google/uuid"
 )
@@ -56,14 +58,15 @@ func discoverBody(network model.AdmittedNetwork, ourNetworkID, intent string,
 		return nil, err
 	}
 
+	// The message is a signals-search discover request: the other exchange hands
+	// it to its own signals-search with its Adapter key, which makes it a sync.
 	// In the body, not the query string: a signature does not cover a query
-	// string, so the page a crawl asked for would not be covered either.
+	// string, so the page asked for would not be covered.
 	return json.Marshal(map[string]any{
 		"context": beckn,
 		"message": map[string]any{
-			"intent": asked,
-			"limit":  size,
-			"offset": offset,
+			"intent":     asked,
+			"pagination": map[string]any{"limit": size, "offset": offset},
 		},
 	})
 }
@@ -94,24 +97,36 @@ type networkCallerConfig struct {
 	networkID  string
 	signingKey string
 	keyID      string
-	timeout    time.Duration
-	pageSize   int
+	// keysFromKeyManager: no key in config; useKeyManager supplies them.
+	keysFromKeyManager bool
+	// requireMeta: an answer without meta is refused rather than read as an
+	// empty last page. Set for signals-search, where a finished walk deletes
+	// what it did not see.
+	requireMeta bool
+	timeout     time.Duration
+	pageSize    int
 }
+
+// signingKeys returns the private key to sign with and its key id.
+type signingKeys func(ctx context.Context) (privateKey, keyID string, err error)
 
 type networkCaller struct {
 	cfg    networkCallerConfig
 	signer *signer.Signer
 	client *http.Client
 	log    *slog.Logger
+	// keys signs when the keys come from the key manager; nil until
+	// useKeyManager. Otherwise the keys in cfg are used.
+	keys signingKeys
 }
 
 func newNetworkCaller(ctx context.Context, cfg networkCallerConfig, log *slog.Logger) (*networkCaller, error) {
 	switch {
 	case cfg.networkID == "":
 		return nil, fmt.Errorf("catalogcrawler: federationNetworkId is required to crawl networks")
-	case cfg.signingKey == "":
+	case !cfg.keysFromKeyManager && cfg.signingKey == "":
 		return nil, fmt.Errorf("catalogcrawler: federationSigningKey is required to crawl networks")
-	case cfg.keyID == "":
+	case !cfg.keysFromKeyManager && cfg.keyID == "":
 		return nil, fmt.Errorf("catalogcrawler: federationKeyId is required to crawl networks")
 	}
 
@@ -130,8 +145,27 @@ func newNetworkCaller(ctx context.Context, cfg networkCallerConfig, log *slog.Lo
 	}, nil
 }
 
-// appliedPage is the page a network says it applied. Counted in resources,
-// which one catalog may hold several of.
+// useKeyManager signs with the keyset the key manager holds for this exchange,
+// read for every discover so a rotated key is used at once, as the sign step
+// reads it for every message.
+func (c *networkCaller) useKeyManager(km definition.KeyManager) {
+	c.keys = func(ctx context.Context) (string, string, error) {
+		ks, err := km.Keyset(ctx, c.cfg.networkID)
+		if err != nil {
+			return "", "", fmt.Errorf("catalogcrawler: reading the signing keyset: %w", err)
+		}
+		if ks == nil || ks.SigningPrivate == "" || ks.UniqueKeyID == "" {
+			return "", "", fmt.Errorf("catalogcrawler: the key manager holds no signing key for %s", c.cfg.networkID)
+		}
+		return ks.SigningPrivate, ks.UniqueKeyID, nil
+	}
+}
+
+// errWalkStalled is a walk the network stopped advancing.
+var errWalkStalled = errors.New("walk stalled")
+
+// appliedPage is the page the other exchange says it applied: signals-search's
+// meta, counted in records.
 type appliedPage struct {
 	Limit  int `json:"limit"`
 	Offset int `json:"offset"`
@@ -176,10 +210,13 @@ func (c *networkCaller) discover(ctx context.Context, network model.AdmittedNetw
 		}
 		// A network that answers the same page forever would otherwise be
 		// walked forever.
+		// An error, not a finished walk: a sync that read only part of what the
+		// network holds must not close its run and delete the rest.
 		if next <= offset {
 			c.log.ErrorContext(ctx, "catalogcrawler: a network is not moving through its pages, crawl stopped",
 				"networkId", network.ID, "offset", offset, "catalogs", catalogs)
-			return nil
+			return fmt.Errorf("catalogcrawler: %s is not moving through its pages (offset %d): %w",
+				network.ID, offset, errWalkStalled)
 		}
 		offset = next
 	}
@@ -226,10 +263,11 @@ func (c *networkCaller) readPage(ctx context.Context, network model.AdmittedNetw
 		return nil, appliedPage{}, fmt.Errorf("catalogcrawler: %s answered %s", network.ID, res.Status)
 	}
 
+	// signals-search's sync response, passed on unchanged by the other exchange.
 	var answer struct {
 		Message struct {
-			Catalogs   []json.RawMessage `json:"catalogs"`
-			Pagination appliedPage       `json:"pagination"`
+			Items []json.RawMessage `json:"items"`
+			Meta  *appliedPage      `json:"meta"`
 		} `json:"message"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&answer); err != nil {
@@ -239,11 +277,21 @@ func (c *networkCaller) readPage(ctx context.Context, network model.AdmittedNetw
 		return nil, appliedPage{}, fmt.Errorf("catalogcrawler: %s answered something unreadable: %w", network.ID, err)
 	}
 
+	if answer.Message.Meta == nil {
+		if c.cfg.requireMeta {
+			c.log.ErrorContext(ctx, "catalogcrawler: a network answered without meta, not a sync answer",
+				"networkId", network.ID)
+			recordCrawl(ctx, start, operationNetworkAsk, outcomeUnreadable)
+			return nil, appliedPage{}, fmt.Errorf("catalogcrawler: %s answered without meta; not a sync answer", network.ID)
+		}
+		answer.Message.Meta = &appliedPage{}
+	}
+	page := *answer.Message.Meta
 	c.log.InfoContext(ctx, "catalogcrawler: a network answered",
-		"networkId", network.ID, "offset", offset, "catalogs", len(answer.Message.Catalogs),
-		"appliedLimit", answer.Message.Pagination.Limit, "resources", answer.Message.Pagination.Total)
+		"networkId", network.ID, "offset", offset, "records", len(answer.Message.Items),
+		"appliedLimit", page.Limit, "total", page.Total)
 	recordCrawl(ctx, start, operationNetworkAsk, outcomeOK)
-	return answer.Message.Catalogs, answer.Message.Pagination, nil
+	return answer.Message.Items, page, nil
 }
 
 // buildRequest builds one page's signed discover. limit and offset are set
@@ -274,7 +322,18 @@ func (c *networkCaller) sign(ctx context.Context, req *http.Request, body []byte
 	created := time.Now().Unix()
 	expires := time.Now().Add(signatureWindow).Unix()
 
-	signature, err := c.signer.Sign(ctx, body, c.cfg.signingKey, created, expires)
+	privateKey, keyID := c.cfg.signingKey, c.cfg.keyID
+	if c.cfg.keysFromKeyManager {
+		if c.keys == nil {
+			return fmt.Errorf("catalogcrawler: no signing key: %q is %q but no key manager was given",
+				cfgSigningKeyFrom, signingKeyFromKeyManager)
+		}
+		var err error
+		if privateKey, keyID, err = c.keys(ctx); err != nil {
+			return err
+		}
+	}
+	signature, err := c.signer.Sign(ctx, body, privateKey, created, expires)
 	if err != nil {
 		return fmt.Errorf("catalogcrawler: signing the discover: %w", err)
 	}
@@ -282,6 +341,6 @@ func (c *networkCaller) sign(ctx context.Context, req *http.Request, body []byte
 	req.Header.Set(model.AuthHeaderSubscriber, fmt.Sprintf(
 		`Signature keyId="%s|%s|ed25519",algorithm="ed25519",created="%d",expires="%d",`+
 			`headers="(created) (expires) digest",signature="%s"`,
-		c.cfg.networkID, c.cfg.keyID, created, expires, signature))
+		c.cfg.networkID, keyID, created, expires, signature))
 	return nil
 }
