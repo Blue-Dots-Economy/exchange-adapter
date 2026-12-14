@@ -24,7 +24,7 @@ Two Blue Dots stacks simulate two deployments, each with its own exchange:
 registry and Vault. Its registry keeps data in its stack's Postgres and its
 adapter caches lookups in its stack's Redis, so it runs through
 `signals-dpg/local-setup/docker-compose.exchange.yml` (signals-dpg
-`LOCAL_SETUP.md` §8), with signals-dpg cloned next to `bluedots-exchange/`. The
+`LOCAL_SETUP.md` §8), with signals-dpg cloned next to `exchange-adapter/` (or `EXCHANGE_ADAPTER_DIR` set). The
 stacks meet only on the Docker network `bluedots-exchanges` and trust each other
 through the CA in the volume `bluedots-exchange-tls`.
 
