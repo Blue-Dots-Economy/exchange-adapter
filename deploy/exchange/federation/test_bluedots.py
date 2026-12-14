@@ -137,6 +137,26 @@ class Schemas(unittest.TestCase):
             bluedots._http_json = real
 
 
+    def test_only_served_item_schemas_are_published(self):
+        """An instance publishes only the domains it serves (R1.8): signals
+        lists every domain of the network, marking each served or not. An
+        entry without the flag (an older signals) counts as served."""
+        real = bluedots._http_json
+        bluedots._http_json = lambda *_a, **_k: (200, [
+            {"kind": "domain_item_schema", "network": "blue_dot", "domain": "seeker",
+             "item_type": "profile_1.0", "schema": {}, "served": True},
+            {"kind": "domain_item_schema", "network": "blue_dot", "domain": "provider",
+             "item_type": "job_posting_1.0", "schema": {}, "served": False},
+            {"kind": "domain_item_schema", "network": "blue_dot", "domain": "mentor",
+             "item_type": "profile_1.0", "schema": {}}])
+        try:
+            with unittest.mock.patch.dict(o.os.environ, {"SIGNALS_API_URL": "http://signals"}):
+                domains = [s["domain"] for s in bluedots.signals_schemas()]
+        finally:
+            bluedots._http_json = real
+        self.assertEqual(domains, ["mentor", "seeker"])
+
+
 class Http(unittest.TestCase):
     """A JSON content type goes only with a body: signals-search refuses an
     empty body declared as JSON, so a purge (DELETE) sent one got a 400."""

@@ -102,7 +102,9 @@ SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 
 def signals_schemas():
-    """The item schemas signals serves: [{network, domain, item_type, schema}]."""
+    """The item schemas signals serves: [{network, domain, item_type, schema}].
+    Signals lists every domain of the network and marks each `served`; only the
+    served ones are published (R1.8). An entry without the flag counts as served."""
     url = env("SIGNALS_API_URL").rstrip("/") + "/api/v1/network/schemas"
     status, body = _http_json("GET", url)
     if status != 200 or not isinstance(body, list):
@@ -110,6 +112,8 @@ def signals_schemas():
     schemas = []
     for entry in body:
         if not isinstance(entry, dict) or entry.get("kind") != "domain_item_schema":
+            continue
+        if entry.get("served") is False:
             continue
         names = [entry.get(k) for k in ("network", "domain", "item_type")]
         if not all(isinstance(n, str) and SEGMENT.fullmatch(n) for n in names):
