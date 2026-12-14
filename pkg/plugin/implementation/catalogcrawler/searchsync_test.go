@@ -1,9 +1,12 @@
 package catalogcrawler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -131,7 +134,7 @@ func TestRecordsTakeTheRunsScopeAndBadOnesAreSkipped(t *testing.T) {
 	scope := model.ItemScope{Network: "blue_dot", Domain: "provider", ItemType: "job_posting_2.0"}
 	noURL := json.RawMessage(`{"item_id":"9","item_state":{},"item_instance_url":null,"item_schema_url":"s",` +
 		`"created_at":"c","updated_at":"u","lifecycle_status":"live"}`)
-	records, skipped, err := recordsFor([]json.RawMessage{syncRecord("1"), noURL, json.RawMessage(`not json`)}, scope, nil)
+	records, skipped, err := recordsFor([]json.RawMessage{syncRecord("1"), noURL, json.RawMessage(`not json`)}, scope, "", nil)
 
 	if err != nil || len(records) != 1 || skipped != 2 {
 		t.Fatalf("records %d, skipped %d; want 1 and 2", len(records), skipped)
@@ -140,5 +143,41 @@ func TestRecordsTakeTheRunsScopeAndBadOnesAreSkipped(t *testing.T) {
 	_ = json.Unmarshal(records[0], &got)
 	if got["item_type"] != "job_posting_2.0" || got["item_id"] != "1" {
 		t.Errorf("record = %v, want item 1 under the run's item type", got)
+	}
+}
+
+// rejectingSink refuses one record of every page, giving signals-search's reason.
+type rejectingSink struct{}
+
+func (rejectingSink) Publish(_ context.Context, req sink.SearchPublish) (sink.SearchResult, error) {
+	if len(req.Records) == 0 {
+		return sink.SearchResult{}, nil
+	}
+	return sink.SearchResult{Accepted: len(req.Records) - 1, Rejected: []sink.SearchRejection{
+		{ItemID: "3", Reason: "SCHEMA_INVALID", Fields: []string{"natureOfJob: required"}},
+	}}, nil
+}
+
+func TestARejectedRecordIsLoggedWithItsReason(t *testing.T) {
+	t.Parallel()
+
+	var logged bytes.Buffer
+	crawl, _ := syncCrawl(pagesAsker{pages: [][]json.RawMessage{
+		{syncRecord("1"), syncRecord("3")},
+	}}, nil, time.Hour)
+	crawl.records = rejectingSink{}
+	crawl.log = slog.New(slog.NewTextHandler(&logged, nil))
+	if err := crawl.run(context.Background()); err != nil {
+		t.Fatalf("run() returned an unexpected error: %v", err)
+	}
+
+	out := logged.String()
+	for _, want := range []string{
+		`level=WARN msg="catalogcrawler: record rejected"`, "networkId=b.oan.local", "itemId=3",
+		"reason=SCHEMA_INVALID", `fields="[natureOfJob: required]"`, "rejected=1",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %q:\n%s", want, out)
+		}
 	}
 }

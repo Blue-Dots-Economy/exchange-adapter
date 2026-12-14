@@ -38,6 +38,8 @@ type SearchPublish struct {
 type SearchRejection struct {
 	ItemID string `json:"item_id"`
 	Reason string `json:"reason"`
+	// Fields lists what made a record SCHEMA_INVALID, as "<path>: <reason>".
+	Fields []string `json:"fields,omitempty"`
 }
 
 // SearchResult is signals-search's answer to a publish.

@@ -17,8 +17,21 @@ Changes, and only these:
     - --operating-profile defaults to HANDSHAKE_OPERATING_PROFILE when set.
     - open_registry() reads HANDSHAKE_NETWORK_ID before BECKN_NETWORK_ID.
     - main() lets bluedots.py add and adjust commands, when it is present.
+    - publish writes ageGatedDomains in the descriptor when the caller sets
+      it; validate_descriptor accepts it as a list of strings (R1.9, Q56).
+    - file_peer compares projectionTtl at the same revision only when the
+      descriptor states one, and says when the registry keeps an earlier
+      value (Sunbird merges updates and refuses null) (R1.9 W2).
+    - suspend files the entry again with only the kept direction instead of
+      clearing federationRole and writing it back: Sunbird adds a nested
+      record written without its osid beside the old one, and reads return
+      either (R1.9 G13). admit reads the agreement back and fails when the
+      registry does not return it as written.
   test_handshake.py
     - Imports handshake instead of oanfed.
+    - A descriptor that drops projectionTtl is still admitted (R1.9 W2).
+    - OurRegistry models Sunbird adding a nested record written without its
+      osid; suspend and admit tests check no copy is written (R1.9 G13).
   server.conf.template
     - Only the descriptor, jwks.json, schema-packs.json and /discover are
       served; /discover goes to the adapter's receiver. OAN's /network,

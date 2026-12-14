@@ -17,8 +17,21 @@ bluedots.h = o
 
 PEER_JOB = "https://network-a.example.org/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml"
 PEER_PROFILE = "https://network-a.example.org/schemas/blue_dot/seeker/profile_1.0/attributes.yaml"
-OUR_JOB = th.OUR_PACK
+PEER_JOB_V2 = "https://network-a.example.org/schemas/blue_dot/provider/job_posting_2.0/attributes.yaml"
+OWN = th.OurRegistry.own_id
+OUR_JOB = f"https://{OWN}/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml"
+OUR_PROFILE = f"https://{OWN}/schemas/blue_dot/seeker/profile_1.0/attributes.yaml"
 MAPPING = "https://network-b.example.org/mappings/network-a.example.org/job_posting_1.0.yaml"
+
+
+def item_schema(domain, item_type, served=True, age_gated=False):
+    return {"network": "blue_dot", "domain": domain, "item_type": item_type, "schema": {"type": "object"},
+            "served": served, "age_gated": age_gated}
+
+
+# This exchange's network: it serves seekers; providers are exchange-only (R1.8).
+OUR_SCHEMAS = [item_schema("provider", "job_posting_1.0", served=False),
+               item_schema("seeker", "profile_1.0")]
 
 
 class Maps(th.Base):
@@ -30,6 +43,13 @@ class Maps(th.Base):
         self.addCleanup(setattr, o, "open_registry", real_open)
         self.addCleanup(setattr, o, "fetcher_from", real_fetcher)
         th.StubRegistry.schema_packs = lambda _self: [PEER_JOB, PEER_PROFILE]
+        real_schemas = bluedots.network_item_schemas
+        self.addCleanup(setattr, bluedots, "network_item_schemas", real_schemas)
+        self.schemas = list(OUR_SCHEMAS)
+        bluedots.network_item_schemas = lambda: self.schemas
+        patcher = unittest.mock.patch.dict(o.os.environ, {"EXCHANGE_ID": OWN})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         super().setUp()
         # As test_handshake's Admission: the peer's documents in self.dir,
         # ours in self.dir/own.
@@ -86,7 +106,7 @@ class Maps(th.Base):
     def test_refused_before_anything_is_written(self):
         cases = [
             ("not among the packs admitted", dict(packs=PEER_PROFILE), (PEER_JOB, OUR_JOB)),
-            ("does not publish it", {}, (PEER_JOB, PEER_PROFILE)),
+            ("not an item schema of this exchange's network", {}, (PEER_JOB, PEER_PROFILE)),
             ("not an https URL", {}, (PEER_JOB, OUR_JOB, "http://example.org/m.yaml")),
             ("only to --direction source", dict(direction="requester", packs=OUR_JOB), (PEER_JOB, OUR_JOB)),
             ("takes <peer pack>", {}, (PEER_JOB,)),
@@ -96,6 +116,32 @@ class Maps(th.Base):
                 with self.assertRaisesRegex(o.FederationError, message):
                     self.admit(m, **kwargs)
                 self.assertIsNone(self.ours.participant(th.NETWORK))
+
+    def test_an_exchange_only_target_is_accepted(self):
+        # R1.9 R9-3: OUR_JOB is not served here (exchange-only), yet copies may land in it.
+        self.admit((PEER_JOB, OUR_JOB, MAPPING))
+        self.assertEqual(self.mappings()[0]["mapTo"], OUR_JOB)
+
+    def test_a_pack_of_an_item_type_this_network_lacks_needs_a_map(self):
+        # R1.9 R9-6: job_posting_2.0 is not in this network's config.
+        self.schemas = OUR_SCHEMAS
+        th.StubRegistry.schema_packs = lambda _self: [PEER_JOB_V2]
+        self.publish(revision=2)
+        with self.assertRaisesRegex(o.FederationError, "has no item schema blue_dot/provider/job_posting_2.0"):
+            self.admit()
+        self.assertIsNone(self.ours.participant(th.NETWORK))
+        self.admit((PEER_JOB_V2, OUR_JOB, MAPPING))
+        self.assertEqual(self.mappings(), [{"schemaPack": PEER_JOB_V2, "mapTo": OUR_JOB, "mapping": MAPPING}])
+
+    def test_an_age_gated_target_needs_the_source_to_age_gate_too(self):
+        # Q56: seekers are age-gated here; the peer must state it age-gates its seekers.
+        self.schemas = [OUR_SCHEMAS[0], item_schema("seeker", "profile_1.0", age_gated=True)]
+        with self.assertRaisesRegex(o.FederationError, "age-gated here"):
+            self.admit(packs=PEER_PROFILE)
+        self.publish(revision=2, age_gated_domains=["blue_dot/seeker"])
+        self.admit(packs=PEER_PROFILE)
+        self.assertEqual(self.ours.participant(th.NETWORK)["federationRole"]["source"]["schemaPacks"],
+                         [PEER_PROFILE])
 
     def test_same_peer_pack_twice_is_refused(self):
         with self.assertRaisesRegex(o.FederationError, "same peer pack twice"):
@@ -155,6 +201,71 @@ class Schemas(unittest.TestCase):
         finally:
             bluedots._http_json = real
         self.assertEqual(domains, ["mentor", "seeker"])
+
+
+    def test_the_age_rule_comes_from_the_network_config(self):
+        real = bluedots._http_json
+        bluedots._http_json = lambda *_a, **_k: (200, [
+            {"kind": "network_config", "network": "blue_dot", "schema": {"id": "blue_dot", "domains": [
+                {"id": "seeker", "guardian_consent_required": True},
+                {"id": "provider", "guardian_consent_required": False}, {"id": "mentor"}]}},
+            {"kind": "domain_item_schema", "network": "blue_dot", "domain": "seeker",
+             "item_type": "profile_1.0", "schema": {}, "served": True},
+            {"kind": "domain_item_schema", "network": "blue_dot", "domain": "provider",
+             "item_type": "job_posting_1.0", "schema": {}, "served": False},
+            {"kind": "domain_item_schema", "network": "blue_dot", "domain": "mentor",
+             "item_type": "profile_1.0", "schema": {}}])
+        try:
+            with unittest.mock.patch.dict(o.os.environ, {"SIGNALS_API_URL": "http://signals"}):
+                found = {s["domain"]: (s["served"], s["age_gated"]) for s in bluedots.network_item_schemas()}
+        finally:
+            bluedots._http_json = real
+        # A domain the config does not mark is treated as age-gated, as signals-search does.
+        self.assertEqual(found, {"seeker": (True, True), "provider": (False, False), "mentor": (True, True)})
+
+
+class SchemaRows(unittest.TestCase):
+    """publish keeps the advertised list (SchemaRegistry rows) equal to the served
+    item schemas (R1.9 R9-2, R9-8)."""
+
+    class Rows:
+        def __init__(self, rows):
+            self.rows = rows
+            self.writes = []
+
+        def _search(self, entity, filters):
+            return [dict(r) for r in self.rows]
+
+        def _write(self, method, path, body):
+            self.writes.append((method, path, body.get("capabilityCode"), body.get("status")))
+
+    def test_rows_follow_what_is_served(self):
+        own = "exchange-b.local"
+        job2 = item_schema("provider", "job_posting_2.0")
+        rows = self.Rows([
+            {"osid": "1-a", **bluedots.schema_row(own, item_schema("provider", "job_posting_1.0")), "status": "active"},
+            {"osid": "1-b", **bluedots.schema_row(own, item_schema("seeker", "profile_1.0")), "status": "active"},
+            {"osid": "1-c", **bluedots.schema_row(own, job2), "status": "inactive"},
+            {"osid": "1-x", "capabilityCode": "oan:weather", "schemaUrl": "https://x", "status": "active"},
+        ])
+        bluedots.sync_schema_rows(rows, own, [job2, item_schema("provider", "job_posting_3.0")])
+        self.assertEqual(sorted(rows.writes), sorted([
+            ("PUT", "SchemaRegistry/1-c", "bluedots:blue_dot.provider.job_posting_2.0", "active"),
+            ("POST", "SchemaRegistry", "bluedots:blue_dot.provider.job_posting_3.0", "active"),
+            ("PUT", "SchemaRegistry/1-a", "bluedots:blue_dot.provider.job_posting_1.0", "inactive"),
+            ("PUT", "SchemaRegistry/1-b", "bluedots:blue_dot.seeker.profile_1.0", "inactive"),
+        ]))
+
+    def test_nothing_is_written_when_the_rows_already_match(self):
+        own = "exchange-b.local"
+        job = item_schema("provider", "job_posting_1.0")
+        rows = self.Rows([{"osid": "1-a", **bluedots.schema_row(own, job), "status": "active"}])
+        bluedots.sync_schema_rows(rows, own, [job])
+        self.assertEqual(rows.writes, [])
+
+    def test_pack_scope(self):
+        self.assertEqual(bluedots.pack_scope(OUR_JOB), ("blue_dot", "provider", "job_posting_1.0"))
+        self.assertIsNone(bluedots.pack_scope(th.PEER_PACK))
 
 
 class Http(unittest.TestCase):

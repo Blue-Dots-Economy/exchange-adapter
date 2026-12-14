@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -178,5 +179,46 @@ func TestTheScheduleKeepsWallTime(t *testing.T) {
 	d.due()
 	if strings.Contains(d.last.String(), "m=") {
 		t.Errorf("the tick gate keeps a monotonic reading: %s", d.last)
+	}
+}
+
+// changingRegistry answers with whatever agreement is current, as the registry
+// does after an admit.
+type changingRegistry struct {
+	mu      sync.Mutex
+	network model.AdmittedNetwork
+}
+
+func (r *changingRegistry) AdmittedNetworks(context.Context) ([]model.AdmittedNetwork, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return []model.AdmittedNetwork{r.network}, nil
+}
+
+func TestAnOnDemandSyncReadsTheAgreementAsItIsNow(t *testing.T) {
+	t.Parallel()
+
+	old := "https://b.local/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml"
+	updated := "https://b.local/schemas/blue_dot/provider/job_posting_2.0/attributes.yaml"
+	b := network("b.local", asSource)
+	b.Source = &model.FederationDirection{SchemaPacks: []string{old}}
+	registry := &changingRegistry{network: b}
+	asker := &packAsker{}
+	crawl := newCrawl(asker, &stubSink{})
+	crawl.registry = registry
+
+	_ = crawl.pass(context.Background(), "b.local")
+	// An admit replaces the agreement; the next on-demand sync must use it
+	// without waiting for the timer refresh (R1.9 W4).
+	registry.mu.Lock()
+	registry.network.Source = &model.FederationDirection{SchemaPacks: []string{updated}}
+	registry.mu.Unlock()
+	_ = crawl.pass(context.Background(), "b.local")
+
+	if len(asker.asked) != 2 {
+		t.Fatalf("discovers sent = %v, want one per sync", asker.asked)
+	}
+	if want := "https://b.local/schemas/blue_dot/provider/job_posting_2.0/context.jsonld"; asker.asked[1][0] != want {
+		t.Errorf("second sync named %v, want the new pack %s", asker.asked[1], want)
 	}
 }

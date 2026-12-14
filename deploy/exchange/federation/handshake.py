@@ -229,6 +229,9 @@ def validate_descriptor(descriptor, now=None):
     ttl = descriptor.get("projectionTtl")
     need(ttl is None or (isinstance(ttl, int) and not isinstance(ttl, bool) and ttl >= 0),
          f"projectionTtl {ttl!r} is not a non-negative integer")
+    gated = descriptor.get("ageGatedDomains")
+    need(gated is None or (isinstance(gated, list) and all(_nonempty_str(d) for d in gated)),
+         "ageGatedDomains is not a list of <network>/<domain> strings")
 
 
 # --- sign and verify ------------------------------------------------------
@@ -501,6 +504,12 @@ def cmd_publish(args):
     }
     if args.projection_ttl is not None:
         descriptor["projectionTtl"] = args.projection_ttl
+    # Blue Dots: the domains whose profiles this network shares only for owners
+    # known to be adults. A peer stores copies of a domain it age-gates only
+    # when this list names the domain they come from.
+    gated = getattr(args, "age_gated_domains", None)
+    if gated is not None:
+        descriptor["ageGatedDomains"] = sorted(gated)
 
     packs = validate_schema_packs(registry.schema_packs())
     signed = sign(descriptor, network_key, key_id)
@@ -567,9 +576,13 @@ class Registry(ReadOnlyRegistry):
         body = {k: v for k, v in record.items() if not k.startswith("os")}
         self._write("PUT", f"Participant/{record['osid']}", body)
 
-    def _write(self, method, path, body):
+    def delete(self, osid):
+        self._write("DELETE", f"Participant/{osid}")
+
+    def _write(self, method, path, body=None):
         request = urllib.request.Request(
-            f"{self.url}/api/v1/{path}", method=method, data=json.dumps(body).encode(),
+            f"{self.url}/api/v1/{path}", method=method,
+            data=None if body is None else json.dumps(body).encode(),
             headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
@@ -651,10 +664,17 @@ def file_peer(registry, descriptor, keyset):
                 f"revision {descriptor['revision']} is below the {held['revision']} we hold; "
                 f"refusing a replay")
         same_key = [k.get("key") for k in held.get("keys") or []] == [record["keys"][0]["key"]]
+        # A descriptor without projectionTtl states none. The registry merges
+        # updates and refuses null, so a value held from an earlier revision
+        # cannot be cleared: it is not compared, and the operator is told.
+        compared = ("baseUrl", "projectionTtl") if "projectionTtl" in record else ("baseUrl",)
         if descriptor["revision"] == held.get("revision") and not (
-                same_key and all(held.get(f) == record.get(f) for f in ("baseUrl", "projectionTtl"))):
+                same_key and all(held.get(f) == record.get(f) for f in compared)):
             raise FederationError(
                 f"revision {descriptor['revision']} is the one we hold, with different contents")
+        if "projectionTtl" not in record and held.get("projectionTtl") is not None:
+            print(f"  {record['participantId']} no longer states projectionTtl; the registry keeps "
+                  f"{held['projectionTtl']} from an earlier revision")
         if same_key:
             record["keys"] = held["keys"]
         registry.update({**held, **record})
@@ -728,9 +748,56 @@ def cmd_admit(args):
     roles[args.direction] = {**held, "schemaPacks": packs, "descriptorRevision": descriptor["revision"],
                              "admittedAt": held.get("admittedAt", now), "updatedAt": now}
     registry.update({**entry, "federationRole": roles})
+    agreement_as_written(registry, args.network_id, args.direction, packs, descriptor["revision"])
     print(f"admitted {args.network_id} as {args.direction} at revision {descriptor['revision']}, "
           f"covering {len(packs)} pack(s); filed under {entry['osid']}")
     return 0
+
+
+# Reads of an entry holding more than one copy of an agreement return any of
+# them, so the read-back reads more than once.
+READ_BACKS = 3
+
+
+def agreement_as_written(registry, network_id, direction, packs, revision):
+    """Read the agreement back and refuse one the registry does not return as written.
+
+    The registry adds a nested record written without its osid beside the old
+    one, and reads then return either (R1.9 G13): a write that succeeded is no
+    proof that reads will see it."""
+    for _ in range(READ_BACKS):
+        entry = registry.participant(network_id) or {}
+        held = (entry.get("federationRole") or {}).get(direction) or {}
+        if sorted(held.get("schemaPacks") or []) != packs or held.get("descriptorRevision") != revision:
+            raise FederationError(
+                f"the registry does not return the {direction} agreement just written for {network_id}: "
+                f"it reads revision {held.get('descriptorRevision')} with "
+                f"{len(held.get('schemaPacks') or [])} pack(s).\n"
+                f"  It may hold an older copy beside the new one. Remove {network_id} and admit it again.")
+
+
+def refiled(entry, roles):
+    """The entry as a new record holding only `roles`: nothing the registry
+    generated, and each key keeping its osid so signatures naming it still resolve."""
+    record = {k: v for k, v in entry.items() if not k.startswith("os") and k != "federationRole"}
+    # Sunbird keeps a supplied osid only without its "1-" prefix (see file_peer).
+    record["keys"] = [{**{k: v for k, v in key.items() if not k.startswith("os")},
+                       "osid": key["osid"].removeprefix("1-")} for key in entry.get("keys") or []]
+    if roles:
+        record["federationRole"] = {d: without_registry_fields(v) for d, v in roles.items()}
+        record["status"] = "active"
+    else:
+        record["status"] = "inactive"
+    return record
+
+
+def without_registry_fields(value):
+    """A nested record without the osid and audit fields the registry adds."""
+    if isinstance(value, dict):
+        return {k: without_registry_fields(v) for k, v in value.items() if not k.startswith("os")}
+    if isinstance(value, list):
+        return [without_registry_fields(v) for v in value]
+    return value
 
 
 def cmd_refresh(args):
@@ -759,23 +826,21 @@ def cmd_suspend(args):
     if args.direction not in roles:
         raise FederationError(f"{args.network_id} is not admitted as {args.direction}")
     kept = {d: v for d, v in roles.items() if d in DIRECTIONS and d != args.direction}
-    # The registry merges objects on update, so a direction is only dropped by
-    # clearing all. That leaves a window with nothing admitted, and a failure
-    # inside it has to say so rather than surface as the write's own error.
-    registry.update({**entry, "federationRole": {}})
+    # The registry cannot drop a nested record: an update merges objects, and
+    # one written without its osid -- {} included -- is added beside the old
+    # one, which reads then return at random (R1.9 G13). So the entry is filed
+    # again, holding only what is kept. With nothing kept it is filed inactive:
+    # an inactive participant is refused when its signature is checked, before
+    # any federation rule is read. Admitting again sets it back to active.
+    record = refiled(entry, kept)
+    registry.delete(entry["osid"])
     try:
-        if kept:
-            registry.update({**registry.participant(args.network_id), "federationRole": kept})
-        else:
-            # Nothing agreed either way, so stop dealing with them at all: an inactive
-            # participant is refused when its signature is checked, before any
-            # federation rule is read. Admitting again sets it back to active.
-            registry.update({**registry.participant(args.network_id), "status": "inactive"})
+        registry.create(record)
     except Exception as err:
         raise FederationError(
-            f"{args.network_id} now has no admission at all: clearing it worked, "
-            f"{'putting back ' + ', '.join(sorted(kept)) if kept else 'switching it off'} "
-            f"did not.\n  Re-admit it in the directions you meant to keep.\n  {err}") from err
+            f"{args.network_id} is no longer in our registry: removing its entry worked, "
+            f"filing it again{' with ' + ', '.join(sorted(kept)) if kept else ''} did not.\n"
+            f"  Admit it again in the directions you meant to keep.\n  {err}") from err
     left = (registry.participant(args.network_id).get("federationRole") or {})
     if args.direction in left:
         raise FederationError(f"the registry still holds {args.network_id} as {args.direction}")

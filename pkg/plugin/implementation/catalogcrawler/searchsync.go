@@ -41,6 +41,16 @@ func (t *syncTally) add(res sink.SearchResult) {
 	t.rejected += len(res.Rejected)
 }
 
+// published counts a publish's answer and logs each record signals-search
+// refused, with its reason, so a rejection can be traced from the log alone.
+func (c *networkCrawl) published(ctx context.Context, networkID string, tally *syncTally, res sink.SearchResult) {
+	tally.add(res)
+	for _, r := range res.Rejected {
+		c.log.WarnContext(ctx, "catalogcrawler: record rejected",
+			"networkId", networkID, "itemId", r.ItemID, "reason", r.Reason, "fields", r.Fields)
+	}
+}
+
 // errSkipRecord marks a record its mapping refused or could not convert. The
 // record is skipped; the run goes on.
 var errSkipRecord = errors.New("record skipped")
@@ -57,7 +67,7 @@ func (c *networkCrawl) syncPack(ctx context.Context, network model.AdmittedNetwo
 	}
 	// Stored as our own pack when the agreement maps it (R1.2 M2), through its
 	// mapping file when it names one.
-	var mappingRef string
+	var mappingRef, schemaURL string
 	if m, mapped := network.MappingFor(pack); mapped {
 		if strings.TrimSpace(m.MapTo) != "" {
 			target, ok := model.ItemScopeOfPack(m.MapTo)
@@ -67,6 +77,9 @@ func (c *networkCrawl) syncPack(ctx context.Context, network model.AdmittedNetwo
 				return
 			}
 			scope = target
+			// The copy is stored as our pack, so it names our pack's schema
+			// (R1.9 W6).
+			schemaURL = strings.TrimSpace(m.MapTo)
 		}
 		mappingRef = strings.TrimSpace(m.Mapping)
 	}
@@ -94,7 +107,7 @@ func (c *networkCrawl) syncPack(ctx context.Context, network model.AdmittedNetwo
 	var tally syncTally
 
 	err := c.asker.discover(ctx, network.ForSourcePack(pack), c.intent, func(page []json.RawMessage) error {
-		records, skipped, err := recordsFor(page, scope, convert)
+		records, skipped, err := recordsFor(page, scope, schemaURL, convert)
 		tally.skipped += skipped
 		if err != nil {
 			return err
@@ -106,7 +119,7 @@ func (c *networkCrawl) syncPack(ctx context.Context, network model.AdmittedNetwo
 		if err != nil {
 			return err
 		}
-		tally.add(res)
+		c.published(ctx, network.ID, &tally, res)
 		return nil
 	})
 	if err != nil {
@@ -123,7 +136,7 @@ func (c *networkCrawl) syncPack(ctx context.Context, network model.AdmittedNetwo
 			"networkId", network.ID, "schemaPack", pack, "syncRunId", run.SyncRunID, "error", err)
 		return
 	}
-	tally.add(res)
+	c.published(ctx, network.ID, &tally, res)
 	c.log.InfoContext(ctx, "catalogcrawler: exchange synced",
 		"networkId", network.ID, "schemaPack", pack, "syncRunId", run.SyncRunID,
 		"pages", tally.pages, "accepted", tally.accepted, "unchanged", tally.unchanged,
@@ -138,9 +151,10 @@ var requiredRecordText = []string{
 }
 
 // recordsFor turns one page into publishable records under this run's scope,
-// converting each with convert when set, and counts what it had to skip. An
-// error other than a skipped record stops the run.
-func recordsFor(page []json.RawMessage, scope model.ItemScope, convert func(map[string]any) error) ([]json.RawMessage, int, error) {
+// converting each with convert when set, and counts what it had to skip. A
+// non-empty schemaURL (the agreement's mapTo) replaces each record's
+// item_schema_url. An error other than a skipped record stops the run.
+func recordsFor(page []json.RawMessage, scope model.ItemScope, schemaURL string, convert func(map[string]any) error) ([]json.RawMessage, int, error) {
 	records := make([]json.RawMessage, 0, len(page))
 	skipped := 0
 	for _, raw := range page {
@@ -161,6 +175,9 @@ func recordsFor(page []json.RawMessage, scope model.ItemScope, convert func(map[
 		record["item_network"] = scope.Network
 		record["item_domain"] = scope.Domain
 		record["item_type"] = scope.ItemType
+		if schemaURL != "" {
+			record["item_schema_url"] = schemaURL
+		}
 		out, err := json.Marshal(record)
 		if err != nil {
 			skipped++

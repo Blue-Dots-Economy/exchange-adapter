@@ -102,6 +102,35 @@ func TestAMappedPackIsConvertedAndStoredAsOurPack(t *testing.T) {
 	}
 }
 
+func TestAMappedRecordNamesTheTargetPackAsItsSchema(t *testing.T) {
+	t.Parallel()
+
+	// R1.9 W6: the copy is stored as our pack, so it names our pack's schema,
+	// not the other exchange's.
+	crawl, out := mappedCrawl(t, model.SchemaMapping{SchemaPack: syncJobsPack, MapTo: syncProfilesPack},
+		[][]json.RawMessage{{syncRecord("1")}})
+	_ = crawl.run(context.Background())
+	records := publishedRecords(t, out)
+	if len(records) != 1 || records[0]["item_schema_url"] != syncProfilesPack {
+		t.Errorf("records = %v, want item_schema_url %s", records, syncProfilesPack)
+	}
+}
+
+func TestAnUnmappedRecordKeepsItsOwnSchema(t *testing.T) {
+	t.Parallel()
+
+	out := &recordingSink{}
+	b := network("b.oan.local", asSource)
+	b.Source = &model.FederationDirection{SchemaPacks: []string{syncJobsPack}}
+	crawl := newCrawl(pagesAsker{pages: [][]json.RawMessage{{syncRecord("1")}}}, nil, b)
+	crawl.records = out
+	_ = crawl.run(context.Background())
+	records := publishedRecords(t, out)
+	if len(records) != 1 || records[0]["item_schema_url"] == syncProfilesPack {
+		t.Errorf("records = %v, want the record's own item_schema_url", records)
+	}
+}
+
 func TestAMapToWithoutAMappingOnlyRenamesTheType(t *testing.T) {
 	t.Parallel()
 

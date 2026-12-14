@@ -108,7 +108,11 @@ in the stack's `exchange-handshake-log` volume.
 ### Schemas and mappings
 
 Each exchange serves its own item schemas, read from the signals API
-(`SIGNALS_API_URL`, `/api/v1/network/schemas`):
+(`SIGNALS_API_URL`, `/api/v1/network/schemas`). `publish` writes a schema file
+for every item schema of the network, and advertises in `schema-packs.json` only
+those the exchange serves (`served: true`), never copies or exchange-only domains
+(R1.9 R9-8): it adds a registry `SchemaRegistry` row for a newly served schema and
+sets the row of one no longer served `inactive`.
 
 | Path on `https://<exchangeId>` | Content |
 |---|---|
@@ -135,7 +139,32 @@ the sync of its pack.
 The mapping is stored in the source agreement (`federationRole.source.schemaMappings`).
 Admitting again replaces the entry for a pack named in `--map` and keeps the others.
 A pack without an entry is stored as is under the item type of the same name. The
-sync applies the mapping (Sync, below).
+sync applies the mapping (Sync, below), and stores the copy with the target pack
+(`mapTo`) as its `item_schema_url`.
+
+| Rule at `admit --direction source` | Refused with |
+|---|---|
+| A `--map` target must be an item schema of this exchange's network, served or exchange-only (R1.8) | `not an item schema of this exchange's network` |
+| A pack whose item type this network does not have needs `--map` | `this exchange's network has no item schema …; name a target with --map` |
+| A pack landing in a domain this network age-gates (`guardian_consent_required`, true when absent) needs the source to state the same for its domain: `ageGatedDomains` in its descriptor, which `publish` writes from the served domains | `… is age-gated here, and … does not state that it age-gates …` |
+
+#### Writing a mapping
+
+| Step | How |
+|---|---|
+| Input | `{"record": <record>}`: the source's shared record. `item_state` holds its public fields and the masks it shares (R1.6): a private field can only be passed through as its mask, never converted. |
+| Output | `item_state` in the target's field names, and `item_locations` |
+| Enum values | Map every source value explicitly (`$lookup` on an object). A value the mapping does not know gives no field: when that field is required by the target, the record does not fit (R1.9 G6). Map unknown values to a target value, or refuse them in `required`. |
+| Dry run | `go run ./cmd/maptest -mapping <file or URL> -record <record.json> -schema <target item schema.json>` runs `required` and `response` as the sync does and checks the result against the target schema (declared fields, types, enum values, required fields that are not private). Exit status 1 when it does not fit. |
+| Sample | A mapping from another item type or version carries `<name>.sample.json` beside it; `go test ./deploy/exchange/mappings/` runs each file on its sample. |
+
+#### Upgrading an item type
+
+| Step | Action |
+|---|---|
+| 1 | The source exchange serves the new item type (e.g. `job_posting_2.0`) and runs `publish`: the new pack is advertised, the old one is no longer |
+| 2 | Each exchange copying from it runs `refresh` (it lists packs it holds that are no longer published), writes a mapping to its own item type, and admits again with `--schema-packs <new pack> --map <new pack> <our pack> <mapping>` |
+| 3 | Copies held under the old pack expire at `projectionTtl` or are deleted by the next complete sync; records the source still holds under its old item type are not served or shared (R1.9 Q57) |
 
 The purge calls `DELETE /v1/exchanges/<id>/records` on signals-search with the
 `exchange-adapter` service user's API key. It goes to the stack's stub unless

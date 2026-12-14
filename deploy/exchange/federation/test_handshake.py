@@ -318,11 +318,17 @@ OUR_PACK = "https://openagrinet.github.io/network-specs/schema/WeatherObservatio
 
 class OurRegistry:
     """Our registry in memory, behaving as Sunbird RC does where admission depends on it:
-    a supplied osid gets "1-" back on create, lists are replaced, objects merged, {} clears."""
+    a supplied osid gets "1-" back on create, lists are replaced, objects merged.
+
+    Measured against a live registry (R1.9 G13): a nested record written without
+    its osid -- {} included -- is not merged or cleared but ADDED beside the old
+    one, and reads then return either. Each such write is counted in `copies`;
+    the merged view stands in for what a read may return."""
     own_id = "network-b.example.org"
 
     def __init__(self):
         self.rows = {}
+        self.copies = 0
 
     def participant(self, participant_id):
         return copy.deepcopy(self.rows.get(participant_id))
@@ -338,10 +344,22 @@ class OurRegistry:
         # Sunbird prepends "1-" to every osid it stores, including one supplied
         # for a nested key -- measured against a live registry, where passing a
         # kid whole produced 1-1-<uuid> and resolved to no key.
+        assert record["participantId"] not in self.rows, "participantId is unique"
         record["osid"] = "1-" + (record.pop("osid", None) or str(uuid.uuid4()))
         for key in record.get("keys") or []:
             key["osid"] = "1-" + (key.pop("osid", None) or str(uuid.uuid4()))
+        roles = record.get("federationRole")
+        if roles is not None:
+            roles["osid"] = "1-" + str(uuid.uuid4())
+            for direction in roles.values():
+                if isinstance(direction, dict):
+                    direction["osid"] = "1-" + str(uuid.uuid4())
         self.rows[record["participantId"]] = record
+
+    def delete(self, osid):
+        found = [pid for pid, r in self.rows.items() if r["osid"] == osid]
+        assert found, f"no participant {osid}"
+        del self.rows[found[0]]
 
     def update(self, record):
         held = self.rows[record["participantId"]]
@@ -349,10 +367,23 @@ class OurRegistry:
         new = copy.deepcopy(record)
         roles = new.pop("federationRole", None)
         held.update(new)
-        if roles == {}:
-            held.pop("federationRole", None)
-        elif roles is not None:
-            held["federationRole"] = {**held.get("federationRole", {}), **roles}
+        if roles is None:
+            return
+        before = held.get("federationRole")
+        if before is None:
+            roles["osid"] = "1-" + str(uuid.uuid4())
+        elif roles.get("osid") != before.get("osid"):
+            self.copies += 1
+            roles["osid"] = before["osid"]
+        for name, direction in roles.items():
+            if not isinstance(direction, dict):
+                continue
+            old = (before or {}).get(name)
+            if old is None:
+                direction.setdefault("osid", "1-" + str(uuid.uuid4()))
+            elif direction.get("osid") != old.get("osid"):
+                self.copies += 1
+        held["federationRole"] = {**(before or {}), **roles}
 
 
 class Admission(Base):
@@ -419,6 +450,18 @@ class Admission(Base):
         self.assertEqual((roles["source"]["schemaPacks"], roles["requester"]["schemaPacks"]),
                          ([PEER_PACK], [OUR_PACK]))
 
+    def test_a_descriptor_that_drops_projection_ttl_is_still_admitted(self):
+        # R1.9 W2: published with projectionTtl, then without it. The registry
+        # merges updates and refuses null, so the old value stays; admitting
+        # again at that revision must not be refused for it.
+        self.publish(revision=2, projection_ttl=3600)
+        self.admit()
+        self.assertEqual(self.held()["projectionTtl"], 3600)
+        self.publish(revision=3)
+        self.refresh()
+        self.admit()
+        self.assertEqual(self.held()["revision"], 3)
+
     def test_refresh_follows_the_documents_but_never_the_admission(self):
         self.admit()
         before = self.held()["federationRole"]
@@ -461,7 +504,7 @@ class Admission(Base):
         self.admit()
         self.admit(direction="requester", packs=OUR_PACK)
         self.suspend("requester")
-        self.assertEqual(list(self.held()["federationRole"]), ["source"])
+        self.assertEqual([d for d in self.held()["federationRole"] if d in o.DIRECTIONS], ["source"])
         self.assertEqual(self.held()["status"], "active",
                          "one direction left, so the network is still dealt with")
         self.suspend("source")
@@ -477,28 +520,46 @@ class Admission(Base):
         self.assertEqual(self.held()["status"], "inactive")
         self.admit()
         self.assertEqual(self.held()["status"], "active")
-        self.assertEqual(list(self.held()["federationRole"]), ["source"])
+        self.assertEqual([d for d in self.held()["federationRole"] if d in o.DIRECTIONS], ["source"])
 
-    def test_a_failed_restore_says_the_record_is_bare(self):
+    def test_suspend_files_the_entry_again_without_a_second_copy(self):
+        self.admit()
+        self.admit(direction="requester", packs=OUR_PACK)
+        kid = [k["osid"] for k in self.held()["keys"]]
+        self.suspend("requester")
+        self.assertEqual(self.ours.copies, 0, "no agreement record written beside an old one")
+        self.assertEqual([k["osid"] for k in self.held()["keys"]], kid,
+                         "keys keep their osid, so signatures naming them still resolve")
+        self.assertEqual(self.held()["federationRole"]["source"]["schemaPacks"], [PEER_PACK])
+        self.admit(direction="requester", packs=OUR_PACK)
+        self.assertEqual(self.ours.copies, 0, "admitting again after a suspend updates in place")
+
+    def test_a_failed_refile_says_the_entry_is_gone(self):
         self.admit()
         self.admit(direction="requester", packs=OUR_PACK)
 
-        # Fails the restore, not the clear: the window this guards is the one
-        # between the two writes.
-        writes = []
-        real = self.ours.update
+        def failing(_record):
+            raise o.FederationError("registry POST returned 503")
 
-        def failing(record):
-            writes.append(record)
-            if len(writes) > 1:
-                raise o.FederationError("registry PUT returned 503")
-            return real(record)
-
-        self.ours.update = failing
-        with self.assertRaisesRegex(o.FederationError, "no admission at all"):
+        self.ours.create = failing
+        with self.assertRaisesRegex(o.FederationError, "(?s)no longer in our registry.*Admit it again"):
             self.suspend("requester")
-        self.ours.update = real
-        self.assertNotIn("federationRole", self.held())
+        self.assertIsNone(self.held())
+
+    def test_admit_refuses_an_agreement_the_registry_does_not_return(self):
+        self.admit()
+        real = self.ours.participant
+
+        def stale(participant_id):
+            entry = real(participant_id)
+            if entry and "federationRole" in entry:
+                entry["federationRole"]["source"]["descriptorRevision"] = 0
+            return entry
+
+        self.publish(revision=2)
+        self.ours.participant = stale
+        with self.assertRaisesRegex(o.FederationError, "does not return the source agreement just written"):
+            self.admit()
 
     def test_our_own_id_and_inactive_peers_are_refused(self):
         with self.assertRaisesRegex(o.FederationError, "is this network"):

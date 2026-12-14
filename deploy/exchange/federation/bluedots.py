@@ -31,7 +31,7 @@ Environment:
     HANDSHAKE_LOG             log file (default /var/log/exchange/handshake.log)
 """
 
-import importlib, json, os, pathlib, re, sys, tempfile, urllib.error, urllib.request
+import importlib, json, os, pathlib, re, sys, tempfile, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 
 # handshake.py, as the module that is running: it passes itself to extend(),
@@ -101,19 +101,27 @@ def vault_keyset(network_id):
 SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 
-def signals_schemas():
-    """The item schemas signals serves: [{network, domain, item_type, schema}].
-    Signals lists every domain of the network and marks each `served`; only the
-    served ones are published (R1.8). An entry without the flag counts as served."""
+def network_item_schemas():
+    """Every item schema of this exchange's network config, read from signals:
+    [{network, domain, item_type, schema, served, age_gated}]. Signals marks each
+    `served` (R1.8); an entry without the flag counts as served. `age_gated` is
+    the domain's `guardian_consent_required` in the network config, true when
+    absent (signals-search's rule for what it shares)."""
     url = env("SIGNALS_API_URL").rstrip("/") + "/api/v1/network/schemas"
     status, body = _http_json("GET", url)
     if status != 200 or not isinstance(body, list):
         raise h.FederationError(f"GET {url} returned {status}")
+    gated = {}
+    for entry in body:
+        if isinstance(entry, dict) and entry.get("kind") == "network_config" and isinstance(entry.get("schema"), dict):
+            config = entry["schema"]
+            for domain in config.get("domains") or []:
+                if isinstance(domain, dict):
+                    gated[(entry.get("network") or config.get("id"), domain.get("id"))] = \
+                        domain.get("guardian_consent_required", True) is not False
     schemas = []
     for entry in body:
         if not isinstance(entry, dict) or entry.get("kind") != "domain_item_schema":
-            continue
-        if entry.get("served") is False:
             continue
         names = [entry.get(k) for k in ("network", "domain", "item_type")]
         if not all(isinstance(n, str) and SEGMENT.fullmatch(n) for n in names):
@@ -122,10 +130,31 @@ def signals_schemas():
         if not isinstance(entry.get("schema"), dict):
             raise h.FederationError(f"signals item schema {'/'.join(names)} has no schema")
         schemas.append({"network": names[0], "domain": names[1], "item_type": names[2],
-                        "schema": entry["schema"]})
-    if not schemas:
-        raise h.FederationError(f"signals serves no item schemas at {url}")
+                        "schema": entry["schema"], "served": entry.get("served") is not False,
+                        "age_gated": gated.get((names[0], names[1]), True)})
     return sorted(schemas, key=lambda s: (s["network"], s["domain"], s["item_type"]))
+
+
+def signals_schemas():
+    """The item schemas this exchange serves: the only ones it advertises (R1.8,
+    R1.9 R9-8)."""
+    served = [s for s in network_item_schemas() if s["served"]]
+    if not served:
+        raise h.FederationError("signals serves no item schemas")
+    return served
+
+
+def pack_scope(url):
+    """(network, domain, item_type) of a Blue Dots pack URL
+    (https://<exchange>/schemas/<network>/<domain>/<item_type>/...), or None."""
+    path = urllib.parse.urlsplit(url).path if isinstance(url, str) else ""
+    parts = path.split("/schemas/", 1)
+    if len(parts) != 2:
+        return None
+    segments = [p for p in parts[1].split("/") if p]
+    if len(segments) < 3 or not all(SEGMENT.fullmatch(p) for p in segments[:3]):
+        return None
+    return tuple(segments[:3])
 
 
 def schema_base(network_id, schema):
@@ -261,6 +290,30 @@ def cmd_register(args):
     return 0
 
 
+def sync_schema_rows(registry, network_id, served):
+    """Make the registry's SchemaRegistry rows -- what publish advertises in
+    schema-packs.json -- the served item schemas: add the missing ones, set
+    served ones active again, set the others inactive (R1.9 R9-2). Only rows of
+    Blue Dots item schemas (capabilityCode bluedots:...) are touched."""
+    wanted = {row["capabilityCode"]: row for row in (schema_row(network_id, s) for s in served)}
+    held = {r.get("capabilityCode"): r for r in registry._search("SchemaRegistry", {})
+            if str(r.get("capabilityCode", "")).startswith("bluedots:")}
+    for code, row in sorted(wanted.items()):
+        current = held.get(code)
+        if current is None:
+            registry._write("POST", "SchemaRegistry", {**row, "status": "active"})
+            print(f"  advertised {row['schemaUrl']}")
+        elif current.get("status") != "active" or current.get("schemaUrl") != row["schemaUrl"]:
+            body = {k: v for k, v in current.items() if not k.startswith("os")}
+            registry._write("PUT", f"SchemaRegistry/{current['osid']}", {**body, **row, "status": "active"})
+            print(f"  advertised {row['schemaUrl']}")
+    for code, current in sorted(held.items()):
+        if code not in wanted and current.get("status") == "active":
+            body = {k: v for k, v in current.items() if not k.startswith("os")}
+            registry._write("PUT", f"SchemaRegistry/{current['osid']}", {**body, "status": "inactive"})
+            print(f"  no longer advertised {current.get('schemaUrl')}")
+
+
 def cmd_publish(args):
     """OAN's publish, signing with the key from Vault. The key is written to a
     private file in memory only for as long as publish runs."""
@@ -272,7 +325,16 @@ def cmd_publish(args):
         descriptor = pathlib.Path(args.out) / ".well-known" / pathlib.PurePosixPath(h.WELL_KNOWN_DESCRIPTOR).name
         args.revision = h.last_published_revision(descriptor) + 1
     keyset = vault_keyset(network_id)
-    write_schemas(args.out, network_id, signals_schemas())
+    schemas = network_item_schemas()
+    served = [s for s in schemas if s["served"]]
+    if not served:
+        raise h.FederationError("signals serves no item schemas")
+    # Every item schema of the network is written, so a mapping target that is
+    # not served here (an exchange-only domain, R1.8) still resolves; only the
+    # served ones are advertised (R1.9 R9-8).
+    write_schemas(args.out, network_id, schemas)
+    sync_schema_rows(h.Registry(args.registry_url, network_id), network_id, served)
+    args.age_gated_domains = sorted({f"{s['network']}/{s['domain']}" for s in served if s["age_gated"]})
     shm = "/dev/shm" if os.path.isdir("/dev/shm") else None
     fd, path = tempfile.mkstemp(prefix="handshake-", suffix=".json", dir=shm)
     try:
@@ -311,12 +373,15 @@ def parse_maps(args):
     packs = sorted({p.strip() for p in args.schema_packs.split(",") if p.strip()})
     if packs == ["all"]:
         packs = sorted(published)
-    ours = set(h.our_schema_packs(args.out))
+    # A target is any item schema of this exchange's network, served or not:
+    # copies may land in an exchange-only domain (R1.8, R1.9 R9-3).
+    own = exchange_id()
+    ours = {pack_url(own, s) for s in network_item_schemas()}
     for e in entries:
         if e["schemaPack"] not in packs:
             raise h.FederationError(f"--map {e['schemaPack']}: not among the packs admitted")
         if e["mapTo"] not in ours:
-            raise h.FederationError(f"--map {e['mapTo']}: this exchange does not publish it")
+            raise h.FederationError(f"--map {e['mapTo']}: not an item schema of this exchange's network")
     return entries
 
 
@@ -341,9 +406,39 @@ def save_maps(network_id, entries):
         print(f"  {m['schemaPack']} -> {m['mapTo']}" + (f" via {m['mapping']}" if "mapping" in m else ""))
 
 
+def check_source_packs(args, entries):
+    """Before admitting a source: each Blue Dots pack must have somewhere to
+    land here -- an item schema of this network, or a --map target (R1.9 R9-6) --
+    and a pack landing in an age-gated domain needs the source to age-gate its
+    own domain too (Q56)."""
+    descriptor, _, published = h.fetcher_from(args).fetch(args.network_id)
+    packs = sorted({p.strip() for p in args.schema_packs.split(",") if p.strip()})
+    if packs == ["all"]:
+        packs = sorted(published)
+    mapped = {e["schemaPack"]: e["mapTo"] for e in entries}
+    schemas = {(s["network"], s["domain"], s["item_type"]): s for s in network_item_schemas()}
+    theirs = set(descriptor.get("ageGatedDomains") or [])
+    for pack in packs:
+        scope = pack_scope(pack)
+        if scope is None:
+            continue
+        target = pack_scope(mapped[pack]) if pack in mapped else scope
+        if target not in schemas:
+            raise h.FederationError(
+                f"{pack}: this exchange's network has no item schema {'/'.join(scope)}; "
+                f"name a target with --map")
+        if schemas[target]["age_gated"] and f"{scope[0]}/{scope[1]}" not in theirs:
+            raise h.FederationError(
+                f"{pack}: {target[0]}/{target[1]} is age-gated here, and {args.network_id} does not "
+                f"state that it age-gates {scope[0]}/{scope[1]} (ageGatedDomains in its descriptor)")
+
+
 def cmd_admit(args):
-    """OAN's admit; for a source, also the schemaMappings named by --map."""
+    """OAN's admit; for a source, also the schemaMappings named by --map, after
+    checking that each pack can be stored here."""
     entries = parse_maps(args)
+    if args.direction == "source":
+        check_source_packs(args, entries)
     code = h.cmd_admit(args)
     if args.direction == "source":
         save_maps(args.network_id, entries)
