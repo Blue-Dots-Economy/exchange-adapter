@@ -25,18 +25,18 @@ registry and Vault. Its registry keeps data in its stack's Postgres and its
 adapter caches lookups in its stack's Redis, so it runs through
 `signals-dpg/local-setup/docker-compose.exchange.yml` (signals-dpg
 `LOCAL_SETUP.md` §8), with signals-dpg cloned next to `exchange-adapter/` (or `EXCHANGE_ADAPTER_DIR` set). The
-stacks meet only on the Docker network `bluedots-exchanges` and trust each other
-through the CA in the volume `bluedots-exchange-tls`.
+stacks meet only on the Docker network `exchanges` and trust each other
+through the CA in the volume `exchange-tls`.
 
 ```sh
 cd <parent>/signals-dpg/local-setup
-docker network create bluedots-exchanges          # once
-docker volume create bluedots-exchange-tls        # once
+docker network create exchanges                   # once
+docker volume create exchange-tls                 # once
 docker compose -f docker-compose.exchange.yml build exchange-adapter
 docker compose -f docker-compose.exchange.yml up -d
 docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
   -f docker-compose.exchange.yml --profile keycloak up -d
-curl -s localhost:8092/health     # "service":"bluedots-exchange-adapter"
+curl -s localhost:8092/health     # "service":"exchange-adapter"
 ```
 
 | Service (container in A / B) | Host port A / B | Purpose |
@@ -105,10 +105,20 @@ Every command appends a JSON line (time, command, exchange id, direction,
 status before and after, result) to `/var/log/exchange/handshake.log`
 in the stack's `exchange-handshake-log` volume.
 
+The handshake reads two values of the deployment from signals-dpg's `.env`:
+
+| Variable | Default | Used for |
+|---|---|---|
+| `EXCHANGE_CAPABILITY_NAMESPACE` | `exchange` | Namespace of the `SchemaRegistry` capability codes (Blue Dots: `bluedots`) |
+| `EXCHANGE_OPERATING_PROFILE` | handshake.py's own | `operatingProfile` in the descriptor (Blue Dots: `BlueDots/v0.1`) |
+
+Changing the namespace on a running exchange leaves the rows written under the
+old one in the registry; delete those once.
+
 ### Schemas and mappings
 
 Each exchange serves its own item schemas, read from the signals API
-(`SIGNALS_API_URL`, `/api/v1/network/schemas`). `publish` writes a schema file
+(`ITEM_SCHEMAS_URL`, `/api/v1/network/schemas`). `publish` writes a schema file
 for every item schema of the network, and advertises in `schema-packs.json` only
 those the exchange serves (`served: true`), never copies or exchange-only domains
 (R1.9 R9-8): it adds a registry `SchemaRegistry` row for a newly served schema and
@@ -166,17 +176,17 @@ sync applies the mapping (Sync, below), and stores the copy with the target pack
 | 2 | Each exchange copying from it runs `refresh` (it lists packs it holds that are no longer published), writes a mapping to its own item type, and admits again with `--schema-packs <new pack> --map <new pack> <our pack> <mapping>` |
 | 3 | Copies held under the old pack expire at `projectionTtl` or are deleted by the next complete sync; records the source still holds under its old item type are not served or shared (R1.9 Q57) |
 
-The purge calls `DELETE /v1/exchanges/<id>/records` on signals-search with the
+The purge calls `DELETE /v1/exchanges/<id>/records` on the discover index (signals-search) with the
 `exchange-adapter` service user's API key. It goes to the stack's stub unless
 both variables below are set when the command runs:
 
 | Variable | Value |
 |---|---|
-| `EXCHANGE_SIGNALS_SEARCH_URL` | `http://signals-search-api:3100` (signals-search started with `--profile search` in that stack) |
-| `EXCHANGE_SIGNALS_SEARCH_API_KEY` | That stack's `exchange-adapter` key, printed by `pnpm --filter api db:seed:services` in signals-dpg |
+| `EXCHANGE_DISCOVER_INDEX_URL` | `http://signals-search-api:3100` (signals-search started with `--profile search` in that stack) |
+| `EXCHANGE_DISCOVER_INDEX_API_KEY` | That stack's `exchange-adapter` key, printed by `pnpm --filter api db:seed:services` in signals-dpg |
 
-`run.sh` reads A's values as `EXCHANGE_A_SIGNALS_SEARCH_URL` and
-`EXCHANGE_A_SIGNALS_SEARCH_API_KEY`; with both set and A's signals-search running,
+`run.sh` reads A's values as `EXCHANGE_A_DISCOVER_INDEX_URL` and
+`EXCHANGE_A_DISCOVER_INDEX_API_KEY`; with both set and A's signals-search running,
 it also checks that `remove` on A deletes B's copies from signals-search. B's
 purge always goes to B's stub.
 
@@ -220,8 +230,8 @@ Crawler settings (`plugins.crawler.config`):
 | `participantId` | - | This exchange's id |
 | `federationEnabled` | `false` | `"true"` runs the sync |
 | `signingKeyFrom` | `config` | `keyManager`: sign with the keyset of the top-level `plugins.keyManager` (Vault); ADR-0005 |
-| `federationSink` | `beckn` | `signalsSearch`: publish to signals-search |
-| `signalsSearchUrl`, `signalsSearchApiKeyEnv` | - | signals-search, and the environment variable holding the `exchange-adapter` key |
+| `federationSink` | `beckn` | `beckn`: Beckn discover, catalogs published to `discoveryPushUrl`. `discoverIndex`: sync into the discover index (signals-search) |
+| `discoverIndexUrl`, `discoverIndexApiKeyEnv` | - | The discover index, and the environment variable holding the `exchange-adapter` key |
 | `federationRefreshSeconds` | `900` | Interval for every source exchange |
 | `federationRefresh.<exchangeId>` | - | Interval for one exchange |
 | `federationPageSize` | `100` | Records per page (signals-search's maximum) |
@@ -237,9 +247,9 @@ curl -s -X POST localhost:8092/crawl/sync -H 'Content-Type: application/json' \
 
 `/crawl/` is on the adapter's internal port only, never on the front door.
 
-`exchangeSync` takes `signalsSearchUrl`, `signalsSearchApiKeyEnv` and
+`exchangeSync` takes `discoverIndexUrl`, `discoverIndexApiKeyEnv` and
 `timeoutSeconds` (default 10). Locally both read the key from
-`SIGNALS_SEARCH_API_KEY`, set from `EXCHANGE_SIGNALS_SEARCH_API_KEY` in each stack;
+`DISCOVER_INDEX_API_KEY`, set from `EXCHANGE_DISCOVER_INDEX_API_KEY` in each stack;
 until it is set, signals-search refuses the calls and nothing is copied. With a
 live job posting on B, `run.sh` checks that A holds a copy of each.
 
@@ -276,8 +286,8 @@ The receiver caches registry lookups in Redis (keys `registry_lookup_*`) for
 
 | Setting | Where in the config | Upstream default | Exchange value | What it changes |
 |---|---|---|---|---|
-| `serviceName` | top level | `beckn-adapter` | `bluedots-exchange-adapter` | `service` in the `/health` response |
-| `serviceName` | `plugins.otelsetup.config` | `beckn-onix` | `bluedots-exchange-adapter` | `service.name` on metrics and traces |
+| `serviceName` | top level | `beckn-adapter` | `exchange-adapter` | `service` in the `/health` response |
+| `serviceName` | `plugins.otelsetup.config` | `beckn-onix` | `exchange-adapter` | `service.name` on metrics and traces |
 | `metricNamePrefix` | `plugins.otelsetup.config` | empty (names unchanged) | `exchange` | `onix_*` and `beckn_*` metrics are exported as `exchange_*` |
 | `namespace` | a module's `payloadStore.config` | `onix` | `exchange` | Redis key prefix `payload:<namespace>:…` |
 | `vaultPath` | a module's `keyManager.config` | `secret/data/keys` | `secret/data/keys` | Where keysets are read |

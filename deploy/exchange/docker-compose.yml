@@ -1,4 +1,4 @@
-# Blue Dots exchange layer, local only: one exchange for the Blue Dots stack it
+# Exchange layer, local only: one exchange for the signals-dpg stack it
 # runs in. Its registry keeps data in that stack's Postgres and its adapter
 # caches lookups in that stack's Redis, so this file runs only through
 # signals-dpg/local-setup/docker-compose.exchange.yml. Credentials below are
@@ -7,10 +7,10 @@
 # Two stacks simulate two deployments: exchange A in project signals-dpg (the
 # defaults below), exchange B in project signals-dpg-b (signals-dpg/local-setup/
 # stack-b.env). They reach each other only through the external network
-# bluedots-exchanges, and trust each other through the CA in the external
-# volume bluedots-exchange-tls. Create both once:
-#   docker network create bluedots-exchanges
-#   docker volume create bluedots-exchange-tls
+# exchanges, and trust each other through the CA in the external volume
+# exchange-tls. Create both once:
+#   docker network create exchanges
+#   docker volume create exchange-tls
 #
 # Service names repeat in both stacks, so on the shared network a stack reaches
 # its own containers by container name (${EXCHANGE_PREFIX}-adapter), never by
@@ -147,9 +147,9 @@ services:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
       SSL_CERT_FILE: /tls/ca/ca.crt
       # Sync (R1.4): the exchange-adapter service user's key for this stack's
-      # signals-search (--profile search). Until it is set, signals-search
-      # refuses the sync's publish and answers (401); nothing is copied.
-      SIGNALS_SEARCH_API_KEY: ${EXCHANGE_SIGNALS_SEARCH_API_KEY:-not-set}
+      # discover index, signals-search (--profile search). Until it is set, the
+      # index refuses the sync's publish and answers (401); nothing is copied.
+      DISCOVER_INDEX_API_KEY: ${EXCHANGE_DISCOVER_INDEX_API_KEY:-not-set}
     volumes:
       - ./config:/app/config:ro
       - exchange-tls:/tls:ro
@@ -210,7 +210,10 @@ services:
       HANDSHAKE_NETWORK_ID: ${EXCHANGE_ID:-exchange-a.local}
       EXCHANGE_NAME: ${EXCHANGE_NAME:-Exchange A}
       HANDSHAKE_DESCRIPTOR_PATH: /.well-known/exchange
-      HANDSHAKE_OPERATING_PROFILE: BlueDots/v0.1
+      # The deployment's own values, from .env. Empty: handshake.py's default
+      # profile, and the capability namespace "exchange".
+      HANDSHAKE_OPERATING_PROFILE: ${EXCHANGE_OPERATING_PROFILE:-}
+      CAPABILITY_NAMESPACE: ${EXCHANGE_CAPABILITY_NAMESPACE:-}
       REGISTRY_URL: http://exchange-registry:8081
       VAULT_ADDR: http://exchange-vault:8200
       VAULT_PATH: secret/data/keys
@@ -220,12 +223,12 @@ services:
       SSL_CERT_FILE: /tls/ca/ca.crt
       HANDSHAKE_LOG: /var/log/exchange/handshake.log
       # Where register and publish read the item schemas this exchange serves.
-      SIGNALS_API_URL: http://signals-api:2742
-      # Purge target. With signals-search running (--profile search):
-      # http://signals-search-api:3100 and the exchange-adapter service user's
-      # API key. Unset: the purge goes to the stub.
-      SIGNALS_SEARCH_URL: ${EXCHANGE_SIGNALS_SEARCH_URL:-http://exchange-stub-upstream:8080}
-      SIGNALS_SEARCH_API_KEY: ${EXCHANGE_SIGNALS_SEARCH_API_KEY:-}
+      ITEM_SCHEMAS_URL: http://signals-api:2742
+      # Purge target, the discover index. With signals-search running
+      # (--profile search): http://signals-search-api:3100 and the
+      # exchange-adapter service user's API key. Unset: the purge goes to the stub.
+      DISCOVER_INDEX_URL: ${EXCHANGE_DISCOVER_INDEX_URL:-http://exchange-stub-upstream:8080}
+      DISCOVER_INDEX_API_KEY: ${EXCHANGE_DISCOVER_INDEX_API_KEY:-}
     volumes:
       - exchange-tls:/tls:ro
       - exchange-well-known:/srv/pub
@@ -234,12 +237,12 @@ services:
 
 networks:
   exchanges:
-    name: bluedots-exchanges
+    name: exchanges
     external: true
 
 volumes:
   exchange-tls:
-    name: bluedots-exchange-tls
+    name: exchange-tls
     external: true
   exchange-well-known:
   exchange-handshake-log:

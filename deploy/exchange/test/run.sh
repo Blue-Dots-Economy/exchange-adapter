@@ -14,7 +14,7 @@ set -eu
 
 repo=$PWD
 setup=${SIGNALS_DPG_DIR:-$repo/../../signals-dpg/local-setup}
-network=bluedots-exchanges
+network=exchanges
 a=exchange-a.local
 b=exchange-b.local
 registry_a=${EXCHANGE_A_REGISTRY_URL:-http://localhost:8094}
@@ -35,17 +35,17 @@ done
 step() { printf '\n== %s\n' "$*"; }
 
 # handshake.py for one exchange, in its own stack: handshake a|b <command> [args]
-# A's purge reaches signals-search when EXCHANGE_A_SIGNALS_SEARCH_URL and
-# EXCHANGE_A_SIGNALS_SEARCH_API_KEY are set; B's always goes to its stub.
+# A's purge reaches signals-search when EXCHANGE_A_DISCOVER_INDEX_URL and
+# EXCHANGE_A_DISCOVER_INDEX_API_KEY are set; B's always goes to its stub.
 handshake() {
 	side=$1
 	shift
 	if [ "$side" = a ]; then
-		(cd "$setup" && EXCHANGE_SIGNALS_SEARCH_URL=${EXCHANGE_A_SIGNALS_SEARCH_URL:-} \
-			EXCHANGE_SIGNALS_SEARCH_API_KEY=${EXCHANGE_A_SIGNALS_SEARCH_API_KEY:-} \
+		(cd "$setup" && EXCHANGE_DISCOVER_INDEX_URL=${EXCHANGE_A_DISCOVER_INDEX_URL:-} \
+			EXCHANGE_DISCOVER_INDEX_API_KEY=${EXCHANGE_A_DISCOVER_INDEX_API_KEY:-} \
 			docker compose -f docker-compose.exchange.yml run --rm -T exchange-handshake "$@")
 	else
-		(cd "$setup" && EXCHANGE_SIGNALS_SEARCH_URL= EXCHANGE_SIGNALS_SEARCH_API_KEY= \
+		(cd "$setup" && EXCHANGE_DISCOVER_INDEX_URL= EXCHANGE_DISCOVER_INDEX_API_KEY= \
 			docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
 			-f docker-compose.exchange.yml run --rm -T exchange-handshake "$@")
 	fi 2>&1 | grep -vE '^ ?(Container|Network|Volume)|^$'
@@ -173,12 +173,12 @@ check -run TestExpectation EXPECT=ACK WAIT_SECONDS=90
 
 # Only with signals-search running with exchange on (--profile search, see
 # LOCAL_SETUP.md §8.4) and A's handshake pointed at it.
-if [ -n "${EXCHANGE_A_SIGNALS_SEARCH_API_KEY:-}" ] && [ -n "${EXCHANGE_A_SIGNALS_SEARCH_URL:-}" ] &&
+if [ -n "${EXCHANGE_A_DISCOVER_INDEX_API_KEY:-}" ] && [ -n "${EXCHANGE_A_DISCOVER_INDEX_URL:-}" ] &&
 	[ "$(docker inspect -f '{{.State.Running}}' signals-search-api 2>/dev/null)" = true ]; then
 	step "remove B on A: B's copies deleted from A's signals-search"
 	copies() { sql signals-postgres "SELECT count(*) FROM items WHERE item_network = '$b'"; }
 	curl -sf -X POST "http://localhost:${SEARCH_API_PORT:-3100}/v1/publish" \
-		-H "x-api-key: $EXCHANGE_A_SIGNALS_SEARCH_API_KEY" -H 'content-type: application/json' -d '{
+		-H "x-api-key: $EXCHANGE_A_DISCOVER_INDEX_API_KEY" -H 'content-type: application/json' -d '{
 		"sourceExchangeId": "'"$b"'", "syncRunId": "5b0d0000-0000-4000-8000-000000000013", "ttlSeconds": 3600,
 		"scope": {"item_network": "blue_dot", "item_domain": "provider", "item_type": "job_posting_1.0"},
 		"records": [{"item_network": "blue_dot", "item_domain": "provider", "item_type": "job_posting_1.0",
@@ -195,9 +195,9 @@ fi
 
 # Sync (R1.4): B's live job postings copied into A's signals-search. Only with
 # both signals-searches running and each adapter given its key
-# (EXCHANGE_SIGNALS_SEARCH_API_KEY in each stack, LOCAL_SETUP.md §8.4).
+# (EXCHANGE_DISCOVER_INDEX_API_KEY in each stack, LOCAL_SETUP.md §8.4).
 # Postings are created and withdrawn in B's web app.
-adapter_key() { docker exec "exchange-$1-adapter" printenv SIGNALS_SEARCH_API_KEY 2>/dev/null || true; }
+adapter_key() { docker exec "exchange-$1-adapter" printenv DISCOVER_INDEX_API_KEY 2>/dev/null || true; }
 if [ "$(docker inspect -f '{{.State.Running}}' signals-search-api 2>/dev/null)" = true ] &&
 	[ "$(docker inspect -f '{{.State.Running}}' signals-b-search-api 2>/dev/null)" = true ] &&
 	[ "$(adapter_key a)" != not-set ] && [ -n "$(adapter_key a)" ] &&

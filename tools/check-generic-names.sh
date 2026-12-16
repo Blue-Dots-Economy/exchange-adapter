@@ -2,7 +2,8 @@
 #
 # Checks the exchange's own config. The code keeps its upstream names as
 # defaults; config/exchange-adapter.yaml must override each user-facing one
-# and must not itself carry a Beckn, OAN or ONIX name.
+# and must not itself carry a Beckn, OAN or ONIX name. The shared code must
+# not carry a project's name either.
 #
 # Run from the repository root: make check-names
 
@@ -29,6 +30,19 @@ for path in config/exchange-*.yaml deploy/exchange; do
 	[ -e "$path" ] || continue
 	if grep -rnIiE --exclude-dir=federation --exclude-dir=schemas "$names" "$path" | grep -vE "$allowed"; then
 		fail "upstream name in $path"
+	fi
+done
+
+# No project name in the shared code: the plugins, the generic config and the
+# handshake toolbox are common to every exchange. A deployment's own names
+# (its discover index, its network) belong in its deploy config.
+project='bluedots|blue[ -]dots|signals[-_ ]?search|SIGNALS_'
+for path in pkg cmd config/exchange-adapter.yaml \
+	deploy/exchange/federation/handshake.py deploy/exchange/federation/exchange_commands.py \
+	deploy/exchange/federation/test_exchange_commands.py; do
+	[ -e "$path" ] || continue
+	if grep -rnIiE "$project" "$path"; then
+		fail "project name in $path"
 	fi
 done
 

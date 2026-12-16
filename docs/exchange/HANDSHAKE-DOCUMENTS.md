@@ -59,7 +59,7 @@ local stack (`exchange-a.local`).
 | `revision` | Yes | Positive integer; increases on each `publish` | Previous published revision + 1 |
 | `status` | Yes | `Active`, `Suspended`, `Retired`; `admit` accepts `Active` only | `publish --status` |
 | `issuedAt` | Yes | UTC `YYYY-MM-DDTHH:MM:SSZ`; at most 300 s ahead of the reader's clock | Publish time |
-| `operatingProfile` | Yes | Non-empty list | `publish --operating-profile` |
+| `operatingProfile` | Yes | Non-empty list | `publish --operating-profile`, default `EXCHANGE_OPERATING_PROFILE` |
 | `schemaPacks` | Yes | `https` URL on `networkId`'s own host | `https://<networkId>/.well-known/schema-packs.json` |
 | `services.discovery` | Yes | `https` URL; peers send signed messages here | Registry `baseUrl` + `/discover` |
 | `contacts` | No | Object of strings | Not set by `publish` |
@@ -103,7 +103,9 @@ valid YAML) and writes a `context.jsonld` beside it:
 ```
 
 `register` also writes one `SchemaRegistry` row per schema in our own registry:
-`capabilityCode` `bluedots:blue_dot.provider.job_posting_1.0`, `version` `v1.0`.
+`capabilityCode` `<namespace>:blue_dot.provider.job_posting_1.0`, `version` `v1.0`.
+The namespace is `EXCHANGE_CAPABILITY_NAMESPACE` (default `exchange`); Blue Dots
+sets `bluedots`.
 
 ## Handshake
 
@@ -261,6 +263,6 @@ Sample request body: `deploy/exchange/test/discover-a-to-b.json`. Rejection code
 | Signing and canonical form | `handshake.py` `canonical`, `sign`, `verify` |
 | Fetch and admit | `handshake.py` `Fetcher.fetch`, `peer_record`, `file_peer`, `cmd_admit` |
 | Agreement check on requests | `pkg/plugin/implementation/sunbirdRegistry/sunbirdRegistry.go` `CheckCrossNetworkRequester`; `pkg/model/admittednetwork.go` |
-| Schema files, mappings | `deploy/exchange/federation/bluedots.py` `write_schemas`, `schema_row`, `parse_maps`, `save_maps` |
+| Schema files, mappings | `deploy/exchange/federation/exchange_commands.py` `write_schemas`, `schema_row`, `parse_maps`, `save_maps` |
 | Registry entry shape | `deploy/exchange/registry/schemas/Participant.json` |
 | Message signature header | `core/module/handler/step.go`, `pkg/plugin/implementation/signer/signer.go` |
