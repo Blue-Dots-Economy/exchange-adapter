@@ -5,9 +5,10 @@
 // the sender is known and the schema pack it names is one its agreement covers.
 // The message between exchanges is already a signals-search sync request, so
 // nothing is translated: the step builds signals-search's context from the
-// checked pack, calls /v2/discover with the Adapter's key (which makes
-// signals-search answer with this exchange's own shareable records) and returns
-// signals-search's message unchanged for signAck to sign.
+// checked pack, calls /v2/discover with the Adapter's key and message.sync
+// (signals-search answers with this exchange's own shareable records, and
+// refuses a sync to any other key) and returns signals-search's message
+// unchanged for signAck to sign. An answer that is not a sync is never passed on.
 package exchangesync
 
 import (
@@ -89,7 +90,6 @@ func New(cfg Config) *Step {
 type request struct {
 	Context map[string]any `json:"context"`
 	Message struct {
-		Intent     json.RawMessage `json:"intent"`
 		Pagination json.RawMessage `json:"pagination"`
 	} `json:"message"`
 }
@@ -110,7 +110,7 @@ func (s *Step) Run(ctx *model.StepContext) error {
 	}
 	messageID, _ := in.Context["messageId"].(string)
 
-	body, err := searchBody(messageID, scope, in.Message.Intent, in.Message.Pagination)
+	body, err := searchBody(messageID, scope, in.Message.Pagination)
 	if err != nil {
 		return err
 	}
@@ -149,17 +149,16 @@ func scopeOf(schemaContext any) (model.ItemScope, error) {
 	return scope, nil
 }
 
-// searchBody is the signals-search sync request. signals-search treats a
-// discover called with the Adapter's key as a sync, so no purpose is sent.
-func searchBody(messageID string, scope model.ItemScope, intent, pagination json.RawMessage) ([]byte, error) {
+// searchBody is the signals-search sync request: message.sync asks for the
+// sync explicitly. The sender's intent is never passed on: a sync ignores it,
+// and a request that were answered as a search must not be shaped by the sender.
+func searchBody(messageID string, scope model.ItemScope, pagination json.RawMessage) ([]byte, error) {
 	if strings.TrimSpace(messageID) == "" {
 		return nil, model.NewBadReqErr("", errors.New("context.messageId is missing"))
 	}
 	message := map[string]any{
 		"intent": json.RawMessage(`{}`),
-	}
-	if len(intent) > 0 && string(intent) != "null" {
-		message["intent"] = intent
+		"sync":   true,
 	}
 	if len(pagination) > 0 && string(pagination) != "null" {
 		message["pagination"] = pagination
@@ -205,7 +204,32 @@ func (s *Step) search(ctx context.Context, body []byte) (json.RawMessage, error)
 	if err := json.Unmarshal(raw, &answer); err != nil || len(answer.Message) == 0 {
 		return nil, fmt.Errorf("answer has no message: %.300s", raw)
 	}
+	if err := checkSyncAnswer(answer.Message); err != nil {
+		return nil, err
+	}
 	return answer.Message, nil
+}
+
+// checkSyncAnswer refuses a message that is not a sync answer: a search
+// answer (meta.sort_applied, records with their owner) must never reach
+// another exchange, whatever signals-search was configured to do.
+func checkSyncAnswer(message json.RawMessage) error {
+	var page struct {
+		Items []map[string]json.RawMessage `json:"items"`
+		Meta  map[string]json.RawMessage   `json:"meta"`
+	}
+	if err := json.Unmarshal(message, &page); err != nil || page.Items == nil || page.Meta == nil {
+		return fmt.Errorf("answer is not a sync page: %.300s", message)
+	}
+	if _, searched := page.Meta["sort_applied"]; searched {
+		return errors.New("answer is a search, not a sync")
+	}
+	for _, item := range page.Items {
+		if _, owned := item["created_by"]; owned {
+			return errors.New("answer carries record owners, not a sync")
+		}
+	}
+	return nil
 }
 
 // answerContext is the request's context turned round: on_discover, from us to

@@ -135,6 +135,41 @@ func TestASyncMustNameExactlyOneBlueDotsPack(t *testing.T) {
 	}
 }
 
+func TestTheSyncIsAskedForWithoutTheSendersIntent(t *testing.T) {
+	f := newFakeSearch(t, http.StatusOK, syncAnswer)
+	if _, err := run(stepFor(f), discoverFrom([]string{jobPack},
+		`{"intent":{"textSearch":"nurse","exchangeScope":"other"},"pagination":{"limit":10,"offset":0}}`)); err != nil {
+		t.Fatalf("Run() returned an unexpected error: %v", err)
+	}
+	message := f.got["message"].(map[string]any)
+	if message["sync"] != true {
+		t.Errorf("message.sync = %v, want true", message["sync"])
+	}
+	if intent, _ := message["intent"].(map[string]any); len(intent) != 0 {
+		t.Errorf("intent = %v, want {}: the sender's intent is never passed on", message["intent"])
+	}
+}
+
+func TestASearchAnswerIsNeverPassedOn(t *testing.T) {
+	for name, reply := range map[string]string{
+		"search meta":   `{"message":{"items":[],"meta":{"total":0,"limit":10,"offset":0,"sort_applied":"newest"}}}`,
+		"record owners": `{"message":{"items":[{"item_id":"b1","created_by":"usr_9"}],"meta":{"total":1,"limit":10,"offset":0}}}`,
+		"not a page":    `{"message":{"hello":"world"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeSearch(t, http.StatusOK, reply)
+			ctx, err := run(stepFor(f), discoverFrom([]string{jobPack}, `{"intent":{}}`))
+			var coded *model.CodedErr
+			if !errors.As(err, &coded) || coded.HTTPStatus() != http.StatusBadGateway {
+				t.Fatalf("err = %v, want a 502", err)
+			}
+			if len(ctx.ResponseBody) != 0 {
+				t.Errorf("answer = %s, want none", ctx.ResponseBody)
+			}
+		})
+	}
+}
+
 func TestASignalsSearchFailureIsABadGateway(t *testing.T) {
 	f := newFakeSearch(t, http.StatusForbidden, `{"error":"FORBIDDEN"}`)
 	ctx, err := run(stepFor(f), discoverFrom([]string{jobPack}, `{"intent":{}}`))
