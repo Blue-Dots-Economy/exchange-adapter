@@ -5,7 +5,7 @@
 Uses the registry and fetcher stubs of test_handshake.py.
 """
 
-import pathlib, sys, tempfile, unittest, unittest.mock
+import argparse, pathlib, sys, tempfile, unittest, unittest.mock
 from types import SimpleNamespace
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
@@ -266,6 +266,43 @@ class SchemaRows(unittest.TestCase):
     def test_pack_scope(self):
         self.assertEqual(bluedots.pack_scope(OUR_JOB), ("blue_dot", "provider", "job_posting_1.0"))
         self.assertIsNone(bluedots.pack_scope(th.PEER_PACK))
+
+
+class Purge(unittest.TestCase):
+    """A purge counts only when signals-search says what it deleted, and can be
+    run again on its own after remove or suspend changed the registry."""
+
+    def purge_with(self, status, answer):
+        env = {"SIGNALS_SEARCH_URL": "http://search", "SIGNALS_SEARCH_API_KEY": "k"}
+        with unittest.mock.patch.dict(bluedots.os.environ, env), \
+                unittest.mock.patch.object(bluedots, "_http_json", return_value=(status, answer)) as call:
+            bluedots.purge("exchange-b.local")
+        return call
+
+    def test_a_purge_signals_search_answered(self):
+        call = self.purge_with(200, {"deleted": 3})
+        self.assertEqual(call.call_args.args[:2], ("DELETE", "http://search/v1/exchanges/exchange-b.local/records"))
+
+    def test_an_answer_that_is_not_signals_search_fails(self):
+        for answer in (None, {}, {"status": "ok"}):
+            with self.assertRaisesRegex(bluedots.h.FederationError, "did not answer as signals-search"):
+                self.purge_with(200, answer)
+
+    def test_a_failed_purge_names_the_command_to_run_again(self):
+        with self.assertRaisesRegex(bluedots.h.FederationError, "purge --network-id exchange-b.local"):
+            self.purge_with(503, None)
+
+    def test_purge_is_a_command(self):
+        parser = argparse.ArgumentParser()
+        commands = parser.add_subparsers(dest="command")
+        for name in ("publish", "verify", "refresh", "admit", "suspend"):
+            sub = commands.add_parser(name)
+            sub.set_defaults(run=lambda args: 0)
+        bluedots.extend(commands, th.o)
+        args = parser.parse_args(["purge", "--network-id", "exchange-b.local"])
+        with unittest.mock.patch.object(bluedots, "purge") as purge:
+            self.assertEqual(bluedots.cmd_purge(args), 0)
+        purge.assert_called_once_with("exchange-b.local")
 
 
 class Http(unittest.TestCase):

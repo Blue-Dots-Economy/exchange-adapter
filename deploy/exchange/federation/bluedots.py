@@ -244,12 +244,18 @@ def purge(network_id):
     headers = {}
     if os.environ.get("SIGNALS_SEARCH_API_KEY"):
         headers["x-api-key"] = os.environ["SIGNALS_SEARCH_API_KEY"]
-    status, _ = _http_json("DELETE", f"{base}/v1/exchanges/{network_id}/records", headers=headers)
+    status, answer = _http_json("DELETE", f"{base}/v1/exchanges/{network_id}/records", headers=headers)
     if not 200 <= status < 300:
         raise h.FederationError(
             f"purge of {network_id} in signals-search returned {status}; the registry change "
-            f"is already made, so re-run the purge with `remove` or `suspend` again")
-    print(f"purged {network_id}'s records in signals-search")
+            f"is already made, so re-run the purge with `purge --network-id {network_id}`")
+    # Only signals-search answers with what it deleted: anything else (the local
+    # stub, a wrong SIGNALS_SEARCH_URL) deleted nothing, whatever its status.
+    if not isinstance(answer, dict) or not isinstance(answer.get("deleted"), int):
+        raise h.FederationError(
+            f"purge of {network_id}: {base} did not answer as signals-search does, so nothing "
+            f"was deleted; check SIGNALS_SEARCH_URL, then run `purge --network-id {network_id}`")
+    print(f"purged {network_id}'s records in signals-search ({answer['deleted']} deleted)")
 
 
 # --- commands -------------------------------------------------------------
@@ -470,6 +476,13 @@ def cmd_remove(args):
     return 0
 
 
+def cmd_purge(args):
+    """Delete the records copied from one exchange, again: for a purge that
+    failed after remove or suspend had already changed the registry."""
+    purge(args.network_id)
+    return 0
+
+
 def cmd_list(args):
     """The peers in our registry, one line each."""
     own = exchange_id()
@@ -522,6 +535,10 @@ def extend(commands, module=None):
     remove = commands.add_parser("remove", help="delete a peer's entry and purge its records")
     remove.add_argument("--network-id", required=True, help="the peer, by its domain")
     remove.set_defaults(run=logged("remove", cmd_remove))
+
+    purge_cmd = commands.add_parser("purge", help="delete the records copied from a peer, again")
+    purge_cmd.add_argument("--network-id", required=True, help="the peer, by its domain")
+    purge_cmd.set_defaults(run=logged("purge", cmd_purge))
 
     list_cmd = commands.add_parser("list", help="the peers in our registry")
     list_cmd.set_defaults(run=cmd_list)
