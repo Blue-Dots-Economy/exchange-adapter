@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -568,35 +567,4 @@ func (a *packAsker) discover(_ context.Context, network model.AdmittedNetwork, _
 	a.asked = append(a.asked, network.SourceContexts())
 	a.mu.Unlock()
 	return each([]json.RawMessage{catalogJSON("cat-" + network.SourcePacks()[0])})
-}
-
-func TestEachSourcePackIsWalkedOnItsOwn(t *testing.T) {
-	t.Parallel()
-
-	jobs := "https://b.oan.local/schemas/job_posting_1.0/attributes.yaml"
-	profiles := "https://b.oan.local/schemas/profile_1.0/attributes.yaml"
-	b := network("b.oan.local", asSource)
-	b.Source = &model.FederationDirection{SchemaPacks: []string{jobs, " ", profiles}}
-
-	asker := &packAsker{}
-	out := &stubSink{}
-	if err := newCrawl(asker, out, b).run(context.Background()); err != nil {
-		t.Fatalf("run() returned an unexpected error: %v", err)
-	}
-
-	want := [][]string{
-		{"https://b.oan.local/schemas/job_posting_1.0/context.jsonld"},
-		{"https://b.oan.local/schemas/profile_1.0/context.jsonld"},
-	}
-	if len(asker.asked) != len(want) {
-		t.Fatalf("discovers sent = %v, want one per pack %v", asker.asked, want)
-	}
-	for i := range want {
-		if !slices.Equal(asker.asked[i], want[i]) {
-			t.Errorf("discover %d named %v, want %v", i, asker.asked[i], want[i])
-		}
-	}
-	if got := len(out.items); got != 2 {
-		t.Errorf("published %d catalogs, want one per pack (2)", got)
-	}
 }

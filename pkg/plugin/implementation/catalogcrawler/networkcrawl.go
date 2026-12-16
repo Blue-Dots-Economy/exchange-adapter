@@ -127,20 +127,15 @@ func (c *networkCrawl) pass(ctx context.Context, only string) error {
 			c.syncSources(ctx, network, network.SourcePacks())
 			continue
 		}
-		// One walk per pack: the other exchange answers one item type at a time.
-		for _, pack := range network.SourcePacks() {
-			if strings.TrimSpace(pack) == "" {
-				continue
-			}
-			one := network.ForSourcePack(strings.TrimSpace(pack))
-			err := c.asker.discover(ctx, one, c.intent, func(page []json.RawMessage) error {
-				c.publishPage(ctx, one, fetchedAt, page)
-				return nil
-			})
-			if err != nil {
-				c.log.ErrorContext(ctx, "catalogcrawler: asking a network failed",
-					"networkId", network.ID, "schemaPack", pack, "error", err)
-			}
+		// One Beckn discover naming every pack we take; the network decides
+		// what we may see from the agreement it holds.
+		err := c.asker.discover(ctx, network, c.intent, func(page []json.RawMessage) error {
+			c.publishPage(ctx, network, fetchedAt, page)
+			return nil
+		})
+		if err != nil {
+			c.log.ErrorContext(ctx, "catalogcrawler: asking a network failed",
+				"networkId", network.ID, "error", err)
 		}
 	}
 	if only != "" && !matched {
@@ -231,7 +226,7 @@ func newNetworkCrawlFrom(ctx context.Context, cfg federationConfig, registry def
 		keyID:      cfg.keyID,
 		// The key manager arrives later, through UseKeyManager.
 		keysFromKeyManager: cfg.keysFromKeyManager,
-		requireMeta:        cfg.toSignalsSearch(),
+		discoverIndex:      cfg.toSignalsSearch(),
 		timeout:            cfg.timeout,
 		pageSize:           cfg.pageSize,
 	}, log)

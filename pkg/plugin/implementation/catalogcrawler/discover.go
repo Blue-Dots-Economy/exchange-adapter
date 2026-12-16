@@ -34,9 +34,10 @@ const (
 )
 
 // discoverBody builds the discover we send to one network. We name both ends; the
-// network decides what we may see from the agreement it holds.
+// network decides what we may see from the agreement it holds. index picks the
+// discover index's sync request over a Beckn discover.
 func discoverBody(network model.AdmittedNetwork, ourNetworkID, intent string,
-	offset, size int) ([]byte, error) {
+	offset, size int, index bool) ([]byte, error) {
 	beckn := map[string]any{
 		"action":     discoverAction,
 		"version":    protocolVersion,
@@ -58,17 +59,18 @@ func discoverBody(network model.AdmittedNetwork, ourNetworkID, intent string,
 		return nil, err
 	}
 
-	// The message is a signals-search discover request: the other exchange hands
-	// it to its own signals-search with its Adapter key, which makes it a sync.
-	// In the body, not the query string: a signature does not cover a query
-	// string, so the page asked for would not be covered.
-	return json.Marshal(map[string]any{
-		"context": beckn,
-		"message": map[string]any{
+	// The page goes in the body, not the query string: a signature does not
+	// cover a query string, so the page asked for would not be covered.
+	message := map[string]any{"intent": asked, "limit": size, "offset": offset}
+	if index {
+		// A discover index request: the other exchange hands it to its own
+		// discover index with its Adapter key, which makes it a sync.
+		message = map[string]any{
 			"intent":     asked,
 			"pagination": map[string]any{"limit": size, "offset": offset},
-		},
-	})
+		}
+	}
+	return json.Marshal(map[string]any{"context": beckn, "message": message})
 }
 
 // parseIntent refuses a malformed intent here rather than at the network.
@@ -99,12 +101,13 @@ type networkCallerConfig struct {
 	keyID      string
 	// keysFromKeyManager: no key in config; useKeyManager supplies them.
 	keysFromKeyManager bool
-	// requireMeta: an answer without meta is refused rather than read as an
-	// empty last page. Set for signals-search, where a finished walk deletes
-	// what it did not see.
-	requireMeta bool
-	timeout     time.Duration
-	pageSize    int
+	// discoverIndex: ask for and read the discover index's sync pages, and
+	// refuse an answer without meta rather than read it as an empty last page,
+	// since a finished walk deletes what it did not see. Otherwise a Beckn
+	// discover, answered with catalogs.
+	discoverIndex bool
+	timeout       time.Duration
+	pageSize      int
 }
 
 // signingKeys returns the private key to sign with and its key id.
@@ -164,8 +167,9 @@ func (c *networkCaller) useKeyManager(km definition.KeyManager) {
 // errWalkStalled is a walk the network stopped advancing.
 var errWalkStalled = errors.New("walk stalled")
 
-// appliedPage is the page the other exchange says it applied: signals-search's
-// meta, counted in records.
+// appliedPage is the page the other exchange says it applied: a Beckn network's
+// pagination, counted in resources, or the discover index's meta, counted in
+// records.
 type appliedPage struct {
 	Limit  int `json:"limit"`
 	Offset int `json:"offset"`
@@ -263,11 +267,14 @@ func (c *networkCaller) readPage(ctx context.Context, network model.AdmittedNetw
 		return nil, appliedPage{}, fmt.Errorf("catalogcrawler: %s answered %s", network.ID, res.Status)
 	}
 
-	// signals-search's sync response, passed on unchanged by the other exchange.
+	// Catalogs and pagination from a Beckn network; items and meta from the
+	// discover index's sync, passed on unchanged by the other exchange.
 	var answer struct {
 		Message struct {
-			Items []json.RawMessage `json:"items"`
-			Meta  *appliedPage      `json:"meta"`
+			Catalogs   []json.RawMessage `json:"catalogs"`
+			Pagination appliedPage       `json:"pagination"`
+			Items      []json.RawMessage `json:"items"`
+			Meta       *appliedPage      `json:"meta"`
 		} `json:"message"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&answer); err != nil {
@@ -277,14 +284,19 @@ func (c *networkCaller) readPage(ctx context.Context, network model.AdmittedNetw
 		return nil, appliedPage{}, fmt.Errorf("catalogcrawler: %s answered something unreadable: %w", network.ID, err)
 	}
 
+	if !c.cfg.discoverIndex {
+		c.log.InfoContext(ctx, "catalogcrawler: a network answered",
+			"networkId", network.ID, "offset", offset, "catalogs", len(answer.Message.Catalogs),
+			"appliedLimit", answer.Message.Pagination.Limit, "resources", answer.Message.Pagination.Total)
+		recordCrawl(ctx, start, operationNetworkAsk, outcomeOK)
+		return answer.Message.Catalogs, answer.Message.Pagination, nil
+	}
+
 	if answer.Message.Meta == nil {
-		if c.cfg.requireMeta {
-			c.log.ErrorContext(ctx, "catalogcrawler: a network answered without meta, not a sync answer",
-				"networkId", network.ID)
-			recordCrawl(ctx, start, operationNetworkAsk, outcomeUnreadable)
-			return nil, appliedPage{}, fmt.Errorf("catalogcrawler: %s answered without meta; not a sync answer", network.ID)
-		}
-		answer.Message.Meta = &appliedPage{}
+		c.log.ErrorContext(ctx, "catalogcrawler: a network answered without meta, not a sync answer",
+			"networkId", network.ID)
+		recordCrawl(ctx, start, operationNetworkAsk, outcomeUnreadable)
+		return nil, appliedPage{}, fmt.Errorf("catalogcrawler: %s answered without meta; not a sync answer", network.ID)
 	}
 	page := *answer.Message.Meta
 	c.log.InfoContext(ctx, "catalogcrawler: a network answered",
@@ -302,7 +314,7 @@ func (c *networkCaller) buildRequest(ctx context.Context, network model.Admitted
 	if err != nil {
 		return nil, err
 	}
-	body, err := discoverBody(network, c.cfg.networkID, intent, offset, size)
+	body, err := discoverBody(network, c.cfg.networkID, intent, offset, size, c.cfg.discoverIndex)
 	if err != nil {
 		return nil, err
 	}
