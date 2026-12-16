@@ -123,13 +123,13 @@ func (c *networkCrawl) pass(ctx context.Context, only string) error {
 			continue
 		}
 		c.markSynced(network.ID, fetchedAt)
+		if c.records != nil {
+			c.syncSources(ctx, network, network.SourcePacks())
+			continue
+		}
 		// One walk per pack: the other exchange answers one item type at a time.
 		for _, pack := range network.SourcePacks() {
 			if strings.TrimSpace(pack) == "" {
-				continue
-			}
-			if c.records != nil {
-				c.syncPack(ctx, network, strings.TrimSpace(pack))
 				continue
 			}
 			one := network.ForSourcePack(strings.TrimSpace(pack))

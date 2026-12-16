@@ -55,48 +55,94 @@ func (c *networkCrawl) published(ctx context.Context, networkID string, tally *s
 // record is skipped; the run goes on.
 var errSkipRecord = errors.New("record skipped")
 
-// syncPack copies one pack from one exchange. A walk, publish or mapping file
-// that fails stops the run without complete, so nothing is deleted; what was
-// published stays until it expires.
-func (c *networkCrawl) syncPack(ctx context.Context, network model.AdmittedNetwork, pack string) {
+// sourcePack is one agreed pack resolved for a sync: where its records are
+// stored, and how each is converted.
+type sourcePack struct {
+	pack      string
+	scope     model.ItemScope
+	schemaURL string                     // the agreement's mapTo, or empty
+	convert   func(map[string]any) error // the mapping, or nil
+}
+
+// resolvePack reads where one pack is stored and how, or logs why it is not
+// synced.
+func (c *networkCrawl) resolvePack(ctx context.Context, network model.AdmittedNetwork, pack string) (sourcePack, bool) {
 	scope, ok := model.ItemScopeOfPack(pack)
 	if !ok {
 		c.log.ErrorContext(ctx, "catalogcrawler: a source pack is not a Blue Dots pack, not synced",
 			"networkId", network.ID, "schemaPack", pack)
-		return
+		return sourcePack{}, false
 	}
+	resolved := sourcePack{pack: pack, scope: scope}
 	// Stored as our own pack when the agreement maps it (R1.2 M2), through its
 	// mapping file when it names one.
-	var mappingRef, schemaURL string
+	var mappingRef string
 	if m, mapped := network.MappingFor(pack); mapped {
 		if strings.TrimSpace(m.MapTo) != "" {
 			target, ok := model.ItemScopeOfPack(m.MapTo)
 			if !ok {
 				c.log.ErrorContext(ctx, "catalogcrawler: a mapping's mapTo is not a Blue Dots pack, not synced",
 					"networkId", network.ID, "schemaPack", pack, "mapTo", m.MapTo)
-				return
+				return sourcePack{}, false
 			}
-			scope = target
+			resolved.scope = target
 			// The copy is stored as our pack, so it names our pack's schema
 			// (R1.9 W6).
-			schemaURL = strings.TrimSpace(m.MapTo)
+			resolved.schemaURL = strings.TrimSpace(m.MapTo)
 		}
 		mappingRef = strings.TrimSpace(m.Mapping)
 	}
-	var convert func(map[string]any) error
 	if mappingRef != "" {
 		if c.mapper == nil {
 			c.log.ErrorContext(ctx, "catalogcrawler: a pack has a mapping but no mapper is configured, not synced",
 				"networkId", network.ID, "schemaPack", pack)
-			return
+			return sourcePack{}, false
 		}
-		convert = func(record map[string]any) error { return c.mapRecord(ctx, mappingRef, record) }
+		resolved.convert = func(record map[string]any) error { return c.mapRecord(ctx, mappingRef, record) }
 	}
+	return resolved, true
+}
+
+// syncSources copies an exchange's agreed packs, one run per scope they are
+// stored under. Packs stored under the same scope (two versions mapped to one
+// of ours) share the run, so the run's close deletes only records none of them
+// still holds, never the other pack's.
+func (c *networkCrawl) syncSources(ctx context.Context, network model.AdmittedNetwork, packs []string) {
 	if network.ProjectionTTL < minSearchTTL || network.ProjectionTTL > maxSearchTTL {
 		c.log.ErrorContext(ctx, "catalogcrawler: projectionTtl is outside what signals-search keeps (60 s to 30 days), not synced",
 			"networkId", network.ID, "projectionTtl", network.ProjectionTTL)
 		return
 	}
+	var order []model.ItemScope
+	byScope := map[model.ItemScope][]sourcePack{}
+	for _, pack := range packs {
+		pack = strings.TrimSpace(pack)
+		if pack == "" {
+			continue
+		}
+		resolved, ok := c.resolvePack(ctx, network, pack)
+		if !ok {
+			continue
+		}
+		if _, seen := byScope[resolved.scope]; !seen {
+			order = append(order, resolved.scope)
+		}
+		byScope[resolved.scope] = append(byScope[resolved.scope], resolved)
+	}
+	for _, scope := range order {
+		c.syncScope(ctx, network, scope, byScope[scope])
+	}
+}
+
+// syncScope copies the packs stored under one scope in one run. A walk,
+// publish or mapping file that fails stops the run without complete, so
+// nothing is deleted; what was published stays until it expires.
+func (c *networkCrawl) syncScope(ctx context.Context, network model.AdmittedNetwork, scope model.ItemScope, packs []sourcePack) {
+	names := make([]string, len(packs))
+	for i, p := range packs {
+		names[i] = p.pack
+	}
+	schemaPack := strings.Join(names, ",")
 
 	run := sink.SearchPublish{
 		SourceExchangeID: network.ID,
@@ -106,26 +152,28 @@ func (c *networkCrawl) syncPack(ctx context.Context, network model.AdmittedNetwo
 	}
 	var tally syncTally
 
-	err := c.asker.discover(ctx, network.ForSourcePack(pack), c.intent, func(page []json.RawMessage) error {
-		records, skipped, err := recordsFor(page, scope, schemaURL, convert)
-		tally.skipped += skipped
+	for _, p := range packs {
+		err := c.asker.discover(ctx, network.ForSourcePack(p.pack), c.intent, func(page []json.RawMessage) error {
+			records, skipped, err := recordsFor(page, scope, p.schemaURL, p.convert)
+			tally.skipped += skipped
+			if err != nil {
+				return err
+			}
+			tally.pages++
+			req := run
+			req.Records = records
+			res, err := c.records.Publish(ctx, req)
+			if err != nil {
+				return err
+			}
+			c.published(ctx, network.ID, &tally, res)
+			return nil
+		})
 		if err != nil {
-			return err
+			c.log.ErrorContext(ctx, "catalogcrawler: sync stopped; nothing deleted, published records stay until they expire",
+				"networkId", network.ID, "schemaPack", p.pack, "syncRunId", run.SyncRunID, "error", err)
+			return
 		}
-		tally.pages++
-		req := run
-		req.Records = records
-		res, err := c.records.Publish(ctx, req)
-		if err != nil {
-			return err
-		}
-		c.published(ctx, network.ID, &tally, res)
-		return nil
-	})
-	if err != nil {
-		c.log.ErrorContext(ctx, "catalogcrawler: sync stopped; nothing deleted, published records stay until they expire",
-			"networkId", network.ID, "schemaPack", pack, "syncRunId", run.SyncRunID, "error", err)
-		return
 	}
 
 	final := run
@@ -133,12 +181,12 @@ func (c *networkCrawl) syncPack(ctx context.Context, network model.AdmittedNetwo
 	res, err := c.records.Publish(ctx, final)
 	if err != nil {
 		c.log.ErrorContext(ctx, "catalogcrawler: closing the sync failed; nothing deleted",
-			"networkId", network.ID, "schemaPack", pack, "syncRunId", run.SyncRunID, "error", err)
+			"networkId", network.ID, "schemaPack", schemaPack, "syncRunId", run.SyncRunID, "error", err)
 		return
 	}
 	c.published(ctx, network.ID, &tally, res)
 	c.log.InfoContext(ctx, "catalogcrawler: exchange synced",
-		"networkId", network.ID, "schemaPack", pack, "syncRunId", run.SyncRunID,
+		"networkId", network.ID, "schemaPack", schemaPack, "syncRunId", run.SyncRunID,
 		"pages", tally.pages, "accepted", tally.accepted, "unchanged", tally.unchanged,
 		"deleted", tally.deleted, "rejected", tally.rejected, "skipped", tally.skipped)
 }

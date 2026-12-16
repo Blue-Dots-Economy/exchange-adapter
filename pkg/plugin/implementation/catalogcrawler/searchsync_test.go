@@ -92,6 +92,47 @@ func TestASyncPublishesEachPageThenCloses(t *testing.T) {
 	}
 }
 
+func TestPacksStoredAsOneScopeShareOneRun(t *testing.T) {
+	t.Parallel()
+
+	// B's job_posting_2.0 is stored as our job_posting_1.0, the scope B's
+	// job_posting_1.0 is stored under too; B's profiles have a scope of their own.
+	const jobs2 = "https://b.oan.local/schemas/blue_dot/provider/job_posting_2.0/attributes.yaml"
+	const profiles = "https://b.oan.local/schemas/blue_dot/seeker/profile_1.0/attributes.yaml"
+	out := &recordingSink{}
+	b := network("b.oan.local", asSource)
+	b.ProjectionTTL = time.Hour
+	b.Source = &model.FederationDirection{
+		SchemaPacks:    []string{syncJobsPack, jobs2, profiles},
+		SchemaMappings: []model.SchemaMapping{{SchemaPack: jobs2, MapTo: syncJobsPack}},
+	}
+	crawl := newCrawl(pagesAsker{pages: [][]json.RawMessage{{syncRecord("1")}}}, nil, b)
+	crawl.records = out
+	if err := crawl.run(context.Background()); err != nil {
+		t.Fatalf("run() returned an unexpected error: %v", err)
+	}
+
+	if len(out.calls) != 5 {
+		t.Fatalf("publishes = %d, want both job packs' pages and one close, then the profiles' page and close", len(out.calls))
+	}
+	jobsRun, profilesRun := out.calls[0].SyncRunID, out.calls[3].SyncRunID
+	if jobsRun == profilesRun {
+		t.Error("the job postings and the profiles share a run, want one run per scope")
+	}
+	for i, call := range out.calls {
+		wantRun, wantType := jobsRun, "job_posting_1.0"
+		if i >= 3 {
+			wantRun, wantType = profilesRun, "profile_1.0"
+		}
+		if call.SyncRunID != wantRun || call.Scope.ItemType != wantType {
+			t.Errorf("publish %d = run %s scope %+v, want run %s of %s", i, call.SyncRunID, call.Scope, wantRun, wantType)
+		}
+		if call.Complete != (i == 2 || i == 4) {
+			t.Errorf("publish %d complete = %v, want a close only after all of a scope's packs", i, call.Complete)
+		}
+	}
+}
+
 func TestASyncThatStopsDeletesNothing(t *testing.T) {
 	t.Parallel()
 
