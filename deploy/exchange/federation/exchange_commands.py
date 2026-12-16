@@ -1,17 +1,18 @@
-"""Blue Dots commands for handshake.py.
+"""Exchange commands for handshake.py.
 
 handshake.py (OpenAgriNet's oanfed.py) calls extend() with its command list.
-This adds what a Blue Dots exchange needs beside OAN's commands:
+This adds what an exchange with a discover index needs beside OAN's commands:
 
     register   our own registry entry, from the keyset in Vault
-    remove     delete a peer's entry, then purge its records in signals-search
+    remove     delete a peer's entry, then purge its records in the discover index
+    purge      purge a peer's records in the discover index again
     list       the peers in our registry
 
 and changes four of OAN's:
 
     publish    signs with the key from Vault; network id, registry, output and
                revision come from the environment; writes this exchange's item
-               schemas, read from signals, under schemas/
+               schemas, read from ITEM_SCHEMAS_URL, under schemas/
     admit      --map records, for a source, how a peer's pack is stored here
     suspend    withdrawing the source direction also purges the peer's records
     every one  appends a line to the handshake log
@@ -22,12 +23,13 @@ Environment:
     REGISTRY_URL              this exchange's registry
     EXCHANGE_NAME             name in our registry entry (default: EXCHANGE_ID)
     EXCHANGE_BASE_URL         address in our registry entry (default: https://EXCHANGE_ID)
-    SIGNALS_API_URL           signals API the item schemas are read from
+    ITEM_SCHEMAS_URL          service the item schemas are read from (GET /api/v1/network/schemas)
+    CAPABILITY_NAMESPACE      namespace of our SchemaRegistry capability codes (default exchange)
     VAULT_ADDR, VAULT_PATH    where the keyset is (VAULT_PATH default secret/data/keys)
     VAULT_ROLE_ID, VAULT_SECRET_ID   AppRole allowed to read it
     WELL_KNOWN_OUT            directory .well-known/ is written into
-    SIGNALS_SEARCH_URL        signals-search base URL for the purge
-    SIGNALS_SEARCH_API_KEY    sent as x-api-key, when set
+    DISCOVER_INDEX_URL        discover index base URL for the purge
+    DISCOVER_INDEX_API_KEY    sent as x-api-key, when set
     HANDSHAKE_LOG             log file (default /var/log/exchange/handshake.log)
 """
 
@@ -52,6 +54,15 @@ def exchange_id():
     return os.environ.get("EXCHANGE_ID") or env("HANDSHAKE_NETWORK_ID")
 
 
+def capability_namespace():
+    """The namespace of our capability codes. Changing it on a running exchange
+    leaves the rows written under the old one; delete those once."""
+    namespace = os.environ.get("CAPABILITY_NAMESPACE") or "exchange"
+    if not re.fullmatch(r"[a-z][a-z0-9-]*", namespace):
+        raise h.FederationError(f"CAPABILITY_NAMESPACE {namespace!r} is not lowercase letters, digits and hyphens")
+    return namespace
+
+
 def now_utc():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -59,7 +70,7 @@ def now_utc():
 # --- Vault ----------------------------------------------------------------
 
 def _http_json(method, url, body=None, headers=None, timeout=15):
-    # A JSON content type only with a body: signals-search (Fastify) refuses an
+    # A JSON content type only with a body: the discover index (Fastify) refuses an
     # empty body declared as JSON, which is what a DELETE would send.
     sent = {} if body is None else {"Content-Type": "application/json"}
     request = urllib.request.Request(
@@ -102,12 +113,12 @@ SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 
 def network_item_schemas():
-    """Every item schema of this exchange's network config, read from signals:
-    [{network, domain, item_type, schema, served, age_gated}]. Signals marks each
+    """Every item schema of this exchange's network config, read from ITEM_SCHEMAS_URL:
+    [{network, domain, item_type, schema, served, age_gated}]. It marks each
     `served` (R1.8); an entry without the flag counts as served. `age_gated` is
     the domain's `guardian_consent_required` in the network config, true when
-    absent (signals-search's rule for what it shares)."""
-    url = env("SIGNALS_API_URL").rstrip("/") + "/api/v1/network/schemas"
+    absent (the discover index's rule for what it shares)."""
+    url = env("ITEM_SCHEMAS_URL").rstrip("/") + "/api/v1/network/schemas"
     status, body = _http_json("GET", url)
     if status != 200 or not isinstance(body, list):
         raise h.FederationError(f"GET {url} returned {status}")
@@ -125,27 +136,27 @@ def network_item_schemas():
             continue
         names = [entry.get(k) for k in ("network", "domain", "item_type")]
         if not all(isinstance(n, str) and SEGMENT.fullmatch(n) for n in names):
-            raise h.FederationError(f"signals names an item schema {'/'.join(map(str, names))!r} "
+            raise h.FederationError(f"ITEM_SCHEMAS_URL names an item schema {'/'.join(map(str, names))!r} "
                                     f"that cannot be a URL path")
         if not isinstance(entry.get("schema"), dict):
-            raise h.FederationError(f"signals item schema {'/'.join(names)} has no schema")
+            raise h.FederationError(f"item schema {'/'.join(names)} has no schema")
         schemas.append({"network": names[0], "domain": names[1], "item_type": names[2],
                         "schema": entry["schema"], "served": entry.get("served") is not False,
                         "age_gated": gated.get((names[0], names[1]), True)})
     return sorted(schemas, key=lambda s: (s["network"], s["domain"], s["item_type"]))
 
 
-def signals_schemas():
+def served_schemas():
     """The item schemas this exchange serves: the only ones it advertises (R1.8,
     R1.9 R9-8)."""
     served = [s for s in network_item_schemas() if s["served"]]
     if not served:
-        raise h.FederationError("signals serves no item schemas")
+        raise h.FederationError("ITEM_SCHEMAS_URL serves no item schemas")
     return served
 
 
 def pack_scope(url):
-    """(network, domain, item_type) of a Blue Dots pack URL
+    """(network, domain, item_type) of a scoped pack URL
     (https://<exchange>/schemas/<network>/<domain>/<item_type>/...), or None."""
     path = urllib.parse.urlsplit(url).path if isinstance(url, str) else ""
     parts = path.split("/schemas/", 1)
@@ -171,7 +182,7 @@ def schema_row(network_id, schema):
     name, _, version = item_type.rpartition("_")
     if not name or not re.fullmatch(r"[0-9]+\.[0-9]+", version):
         raise h.FederationError(f"item type {item_type!r} does not end in a version like _1.0")
-    return {"capabilityCode": f"bluedots:{schema['network']}.{schema['domain']}.{item_type}",
+    return {"capabilityCode": f"{capability_namespace()}:{schema['network']}.{schema['domain']}.{item_type}",
             "name": item_type, "version": f"v{version}", "schemaUrl": pack_url(network_id, schema)}
 
 
@@ -235,27 +246,27 @@ def write_log(line):
         print(f"handshake: could not write {LOG_PATH}: {err}", file=sys.stderr)
 
 
-# --- signals-search purge -------------------------------------------------
+# --- the discover index purge -------------------------------------------------
 
 def purge(network_id):
     """Delete the records copied from this exchange. The registry change already
     happened, so a failure says to re-run rather than undoing it."""
-    base = env("SIGNALS_SEARCH_URL").rstrip("/")
+    base = env("DISCOVER_INDEX_URL").rstrip("/")
     headers = {}
-    if os.environ.get("SIGNALS_SEARCH_API_KEY"):
-        headers["x-api-key"] = os.environ["SIGNALS_SEARCH_API_KEY"]
+    if os.environ.get("DISCOVER_INDEX_API_KEY"):
+        headers["x-api-key"] = os.environ["DISCOVER_INDEX_API_KEY"]
     status, answer = _http_json("DELETE", f"{base}/v1/exchanges/{network_id}/records", headers=headers)
     if not 200 <= status < 300:
         raise h.FederationError(
-            f"purge of {network_id} in signals-search returned {status}; the registry change "
+            f"purge of {network_id} in the discover index returned {status}; the registry change "
             f"is already made, so re-run the purge with `purge --network-id {network_id}`")
-    # Only signals-search answers with what it deleted: anything else (the local
-    # stub, a wrong SIGNALS_SEARCH_URL) deleted nothing, whatever its status.
+    # Only the discover index answers with what it deleted: anything else (the local
+    # stub, a wrong DISCOVER_INDEX_URL) deleted nothing, whatever its status.
     if not isinstance(answer, dict) or not isinstance(answer.get("deleted"), int):
         raise h.FederationError(
-            f"purge of {network_id}: {base} did not answer as signals-search does, so nothing "
-            f"was deleted; check SIGNALS_SEARCH_URL, then run `purge --network-id {network_id}`")
-    print(f"purged {network_id}'s records in signals-search ({answer['deleted']} deleted)")
+            f"purge of {network_id}: {base} did not answer as the discover index does, so nothing "
+            f"was deleted; check DISCOVER_INDEX_URL, then run `purge --network-id {network_id}`")
+    print(f"purged {network_id}'s records in the discover index ({answer['deleted']} deleted)")
 
 
 # --- commands -------------------------------------------------------------
@@ -287,7 +298,7 @@ def cmd_register(args):
     h.stored_as_written(registry, network_id, kid, public)
     print(f"  signing key id {kid}")
 
-    for row in [schema_row(network_id, s) for s in signals_schemas()]:
+    for row in [schema_row(network_id, s) for s in served_schemas()]:
         if registry._search("SchemaRegistry", {"capabilityCode": {"eq": row["capabilityCode"]}}):
             print(f"  {row['capabilityCode']}: already present")
             continue
@@ -300,10 +311,10 @@ def sync_schema_rows(registry, network_id, served):
     """Make the registry's SchemaRegistry rows -- what publish advertises in
     schema-packs.json -- the served item schemas: add the missing ones, set
     served ones active again, set the others inactive (R1.9 R9-2). Only rows of
-    Blue Dots item schemas (capabilityCode bluedots:...) are touched."""
+    our item schemas (capabilityCode <CAPABILITY_NAMESPACE>:...) are touched."""
     wanted = {row["capabilityCode"]: row for row in (schema_row(network_id, s) for s in served)}
     held = {r.get("capabilityCode"): r for r in registry._search("SchemaRegistry", {})
-            if str(r.get("capabilityCode", "")).startswith("bluedots:")}
+            if str(r.get("capabilityCode", "")).startswith(capability_namespace() + ":")}
     for code, row in sorted(wanted.items()):
         current = held.get(code)
         if current is None:
@@ -334,7 +345,7 @@ def cmd_publish(args):
     schemas = network_item_schemas()
     served = [s for s in schemas if s["served"]]
     if not served:
-        raise h.FederationError("signals serves no item schemas")
+        raise h.FederationError("ITEM_SCHEMAS_URL serves no item schemas")
     # Every item schema of the network is written, so a mapping target that is
     # not served here (an exchange-only domain, R1.8) still resolves; only the
     # served ones are advertised (R1.9 R9-8).
@@ -413,7 +424,7 @@ def save_maps(network_id, entries):
 
 
 def check_source_packs(args, entries):
-    """Before admitting a source: each Blue Dots pack must have somewhere to
+    """Before admitting a source: each scoped pack must have somewhere to
     land here -- an item schema of this network, or a --map target (R1.9 R9-6) --
     and a pack landing in an age-gated domain needs the source to age-gate its
     own domain too (Q56)."""
@@ -506,7 +517,7 @@ def _optional(parser, *dests):
 
 
 def extend(commands, module=None):
-    """Add the Blue Dots commands to handshake.py's, and adjust OAN's."""
+    """Add the exchange commands to handshake.py's, and adjust OAN's."""
     global h
     h = module or importlib.import_module("handshake")
     choices = commands.choices

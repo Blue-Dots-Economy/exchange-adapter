@@ -16,7 +16,7 @@ Changes, and only these:
     - The program name in help and errors is the file's own (PROGRAM).
     - --operating-profile defaults to HANDSHAKE_OPERATING_PROFILE when set.
     - open_registry() reads HANDSHAKE_NETWORK_ID before BECKN_NETWORK_ID.
-    - main() lets bluedots.py add and adjust commands, when it is present.
+    - main() lets exchange_commands.py add and adjust commands, when it is present.
     - publish writes ageGatedDomains in the descriptor when the caller sets
       it; validate_descriptor accepts it as a list of strings (R1.9, Q56).
     - file_peer compares projectionTtl at the same revision only when the

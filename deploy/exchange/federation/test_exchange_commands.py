@@ -1,6 +1,6 @@
-"""Checks for the Blue Dots additions in bluedots.py.
+"""Checks for the exchange commands in exchange_commands.py.
 
-    python3 -m unittest test_bluedots.py
+    python3 -m unittest test_exchange_commands.py
 
 Uses the registry and fetcher stubs of test_handshake.py.
 """
@@ -10,10 +10,12 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import test_handshake as th
-import bluedots
+import exchange_commands
 
 o = th.o
-bluedots.h = o
+exchange_commands.h = o
+# The tests expect the default namespace, whatever the container sets.
+o.os.environ.pop("CAPABILITY_NAMESPACE", None)
 
 PEER_JOB = "https://network-a.example.org/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml"
 PEER_PROFILE = "https://network-a.example.org/schemas/blue_dot/seeker/profile_1.0/attributes.yaml"
@@ -43,10 +45,10 @@ class Maps(th.Base):
         self.addCleanup(setattr, o, "open_registry", real_open)
         self.addCleanup(setattr, o, "fetcher_from", real_fetcher)
         th.StubRegistry.schema_packs = lambda _self: [PEER_JOB, PEER_PROFILE]
-        real_schemas = bluedots.network_item_schemas
-        self.addCleanup(setattr, bluedots, "network_item_schemas", real_schemas)
+        real_schemas = exchange_commands.network_item_schemas
+        self.addCleanup(setattr, exchange_commands, "network_item_schemas", real_schemas)
         self.schemas = list(OUR_SCHEMAS)
-        bluedots.network_item_schemas = lambda: self.schemas
+        exchange_commands.network_item_schemas = lambda: self.schemas
         patcher = unittest.mock.patch.dict(o.os.environ, {"EXCHANGE_ID": OWN})
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -65,7 +67,7 @@ class Maps(th.Base):
             o.json.dumps({"schemaPacks": [OUR_JOB]}))
 
     def admit(self, *maps, direction="source", packs="all"):
-        return bluedots.cmd_admit(SimpleNamespace(
+        return exchange_commands.cmd_admit(SimpleNamespace(
             network_id=th.NETWORK, direction=direction, schema_packs=packs,
             out=str(self.ours_dir), map=[list(m) for m in maps] or None))
 
@@ -153,42 +155,52 @@ class Schemas(unittest.TestCase):
               "schema": {"type": "object"}}
 
     def test_row(self):
-        self.assertEqual(bluedots.schema_row("exchange-a.local", self.SCHEMA), {
-            "capabilityCode": "bluedots:blue_dot.provider.job_posting_1.0",
+        self.assertEqual(exchange_commands.schema_row("exchange-a.local", self.SCHEMA), {
+            "capabilityCode": "exchange:blue_dot.provider.job_posting_1.0",
             "name": "job_posting_1.0", "version": "v1.0",
             "schemaUrl": "https://exchange-a.local/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml"})
 
+    def test_the_namespace_comes_from_the_environment(self):
+        with unittest.mock.patch.dict(o.os.environ, {"CAPABILITY_NAMESPACE": "acme"}):
+            row = exchange_commands.schema_row("exchange-a.local", self.SCHEMA)
+        self.assertEqual(row["capabilityCode"], "acme:blue_dot.provider.job_posting_1.0")
+
+    def test_a_namespace_that_is_not_a_name_is_refused(self):
+        with unittest.mock.patch.dict(o.os.environ, {"CAPABILITY_NAMESPACE": "Not A Name"}), \
+                self.assertRaisesRegex(o.FederationError, "CAPABILITY_NAMESPACE"):
+            exchange_commands.schema_row("exchange-a.local", self.SCHEMA)
+
     def test_item_type_without_a_version_is_refused(self):
         with self.assertRaisesRegex(o.FederationError, "does not end in a version"):
-            bluedots.schema_row("exchange-a.local", {**self.SCHEMA, "item_type": "job_posting"})
+            exchange_commands.schema_row("exchange-a.local", {**self.SCHEMA, "item_type": "job_posting"})
 
     def test_files(self):
         out = pathlib.Path(tempfile.mkdtemp())
-        bluedots.write_schemas(out, "exchange-a.local", [self.SCHEMA])
+        exchange_commands.write_schemas(out, "exchange-a.local", [self.SCHEMA])
         directory = out / "schemas" / "blue_dot" / "provider" / "job_posting_1.0"
         self.assertEqual(o.json.loads((directory / "attributes.yaml").read_text()), {"type": "object"})
         self.assertEqual(o.json.loads((directory / "context.jsonld").read_text())["@context"]["@vocab"],
                          "https://exchange-a.local/schemas/blue_dot/provider/job_posting_1.0/")
 
-    def test_signals_names_that_are_not_url_paths_are_refused(self):
-        real = bluedots._http_json
-        bluedots._http_json = lambda *_a, **_k: (200, [
+    def test_schema_names_that_are_not_url_paths_are_refused(self):
+        real = exchange_commands._http_json
+        exchange_commands._http_json = lambda *_a, **_k: (200, [
             {"kind": "domain_item_schema", "network": "..", "domain": "d", "item_type": "t_1.0",
              "schema": {}}])
         try:
-            with unittest.mock.patch.dict(o.os.environ, {"SIGNALS_API_URL": "http://signals"}):
+            with unittest.mock.patch.dict(o.os.environ, {"ITEM_SCHEMAS_URL": "http://schemas"}):
                 with self.assertRaisesRegex(o.FederationError, "cannot be a URL path"):
-                    bluedots.signals_schemas()
+                    exchange_commands.served_schemas()
         finally:
-            bluedots._http_json = real
+            exchange_commands._http_json = real
 
 
     def test_only_served_item_schemas_are_published(self):
-        """An instance publishes only the domains it serves (R1.8): signals
+        """An instance publishes only the domains it serves (R1.8): the schema service
         lists every domain of the network, marking each served or not. An
-        entry without the flag (an older signals) counts as served."""
-        real = bluedots._http_json
-        bluedots._http_json = lambda *_a, **_k: (200, [
+        entry without the flag (an older schema service) counts as served."""
+        real = exchange_commands._http_json
+        exchange_commands._http_json = lambda *_a, **_k: (200, [
             {"kind": "domain_item_schema", "network": "blue_dot", "domain": "seeker",
              "item_type": "profile_1.0", "schema": {}, "served": True},
             {"kind": "domain_item_schema", "network": "blue_dot", "domain": "provider",
@@ -196,16 +208,16 @@ class Schemas(unittest.TestCase):
             {"kind": "domain_item_schema", "network": "blue_dot", "domain": "mentor",
              "item_type": "profile_1.0", "schema": {}}])
         try:
-            with unittest.mock.patch.dict(o.os.environ, {"SIGNALS_API_URL": "http://signals"}):
-                domains = [s["domain"] for s in bluedots.signals_schemas()]
+            with unittest.mock.patch.dict(o.os.environ, {"ITEM_SCHEMAS_URL": "http://schemas"}):
+                domains = [s["domain"] for s in exchange_commands.served_schemas()]
         finally:
-            bluedots._http_json = real
+            exchange_commands._http_json = real
         self.assertEqual(domains, ["mentor", "seeker"])
 
 
     def test_the_age_rule_comes_from_the_network_config(self):
-        real = bluedots._http_json
-        bluedots._http_json = lambda *_a, **_k: (200, [
+        real = exchange_commands._http_json
+        exchange_commands._http_json = lambda *_a, **_k: (200, [
             {"kind": "network_config", "network": "blue_dot", "schema": {"id": "blue_dot", "domains": [
                 {"id": "seeker", "guardian_consent_required": True},
                 {"id": "provider", "guardian_consent_required": False}, {"id": "mentor"}]}},
@@ -216,11 +228,11 @@ class Schemas(unittest.TestCase):
             {"kind": "domain_item_schema", "network": "blue_dot", "domain": "mentor",
              "item_type": "profile_1.0", "schema": {}}])
         try:
-            with unittest.mock.patch.dict(o.os.environ, {"SIGNALS_API_URL": "http://signals"}):
-                found = {s["domain"]: (s["served"], s["age_gated"]) for s in bluedots.network_item_schemas()}
+            with unittest.mock.patch.dict(o.os.environ, {"ITEM_SCHEMAS_URL": "http://schemas"}):
+                found = {s["domain"]: (s["served"], s["age_gated"]) for s in exchange_commands.network_item_schemas()}
         finally:
-            bluedots._http_json = real
-        # A domain the config does not mark is treated as age-gated, as signals-search does.
+            exchange_commands._http_json = real
+        # A domain the config does not mark is treated as age-gated, as the discover index does.
         self.assertEqual(found, {"seeker": (True, True), "provider": (False, False), "mentor": (True, True)})
 
 
@@ -243,53 +255,53 @@ class SchemaRows(unittest.TestCase):
         own = "exchange-b.local"
         job2 = item_schema("provider", "job_posting_2.0")
         rows = self.Rows([
-            {"osid": "1-a", **bluedots.schema_row(own, item_schema("provider", "job_posting_1.0")), "status": "active"},
-            {"osid": "1-b", **bluedots.schema_row(own, item_schema("seeker", "profile_1.0")), "status": "active"},
-            {"osid": "1-c", **bluedots.schema_row(own, job2), "status": "inactive"},
+            {"osid": "1-a", **exchange_commands.schema_row(own, item_schema("provider", "job_posting_1.0")), "status": "active"},
+            {"osid": "1-b", **exchange_commands.schema_row(own, item_schema("seeker", "profile_1.0")), "status": "active"},
+            {"osid": "1-c", **exchange_commands.schema_row(own, job2), "status": "inactive"},
             {"osid": "1-x", "capabilityCode": "oan:weather", "schemaUrl": "https://x", "status": "active"},
         ])
-        bluedots.sync_schema_rows(rows, own, [job2, item_schema("provider", "job_posting_3.0")])
+        exchange_commands.sync_schema_rows(rows, own, [job2, item_schema("provider", "job_posting_3.0")])
         self.assertEqual(sorted(rows.writes), sorted([
-            ("PUT", "SchemaRegistry/1-c", "bluedots:blue_dot.provider.job_posting_2.0", "active"),
-            ("POST", "SchemaRegistry", "bluedots:blue_dot.provider.job_posting_3.0", "active"),
-            ("PUT", "SchemaRegistry/1-a", "bluedots:blue_dot.provider.job_posting_1.0", "inactive"),
-            ("PUT", "SchemaRegistry/1-b", "bluedots:blue_dot.seeker.profile_1.0", "inactive"),
+            ("PUT", "SchemaRegistry/1-c", "exchange:blue_dot.provider.job_posting_2.0", "active"),
+            ("POST", "SchemaRegistry", "exchange:blue_dot.provider.job_posting_3.0", "active"),
+            ("PUT", "SchemaRegistry/1-a", "exchange:blue_dot.provider.job_posting_1.0", "inactive"),
+            ("PUT", "SchemaRegistry/1-b", "exchange:blue_dot.seeker.profile_1.0", "inactive"),
         ]))
 
     def test_nothing_is_written_when_the_rows_already_match(self):
         own = "exchange-b.local"
         job = item_schema("provider", "job_posting_1.0")
-        rows = self.Rows([{"osid": "1-a", **bluedots.schema_row(own, job), "status": "active"}])
-        bluedots.sync_schema_rows(rows, own, [job])
+        rows = self.Rows([{"osid": "1-a", **exchange_commands.schema_row(own, job), "status": "active"}])
+        exchange_commands.sync_schema_rows(rows, own, [job])
         self.assertEqual(rows.writes, [])
 
     def test_pack_scope(self):
-        self.assertEqual(bluedots.pack_scope(OUR_JOB), ("blue_dot", "provider", "job_posting_1.0"))
-        self.assertIsNone(bluedots.pack_scope(th.PEER_PACK))
+        self.assertEqual(exchange_commands.pack_scope(OUR_JOB), ("blue_dot", "provider", "job_posting_1.0"))
+        self.assertIsNone(exchange_commands.pack_scope(th.PEER_PACK))
 
 
 class Purge(unittest.TestCase):
-    """A purge counts only when signals-search says what it deleted, and can be
+    """A purge counts only when the discover index says what it deleted, and can be
     run again on its own after remove or suspend changed the registry."""
 
     def purge_with(self, status, answer):
-        env = {"SIGNALS_SEARCH_URL": "http://search", "SIGNALS_SEARCH_API_KEY": "k"}
-        with unittest.mock.patch.dict(bluedots.os.environ, env), \
-                unittest.mock.patch.object(bluedots, "_http_json", return_value=(status, answer)) as call:
-            bluedots.purge("exchange-b.local")
+        env = {"DISCOVER_INDEX_URL": "http://search", "DISCOVER_INDEX_API_KEY": "k"}
+        with unittest.mock.patch.dict(exchange_commands.os.environ, env), \
+                unittest.mock.patch.object(exchange_commands, "_http_json", return_value=(status, answer)) as call:
+            exchange_commands.purge("exchange-b.local")
         return call
 
-    def test_a_purge_signals_search_answered(self):
+    def test_a_purge_the_index_answered(self):
         call = self.purge_with(200, {"deleted": 3})
         self.assertEqual(call.call_args.args[:2], ("DELETE", "http://search/v1/exchanges/exchange-b.local/records"))
 
-    def test_an_answer_that_is_not_signals_search_fails(self):
+    def test_an_answer_that_is_not_the_index_fails(self):
         for answer in (None, {}, {"status": "ok"}):
-            with self.assertRaisesRegex(bluedots.h.FederationError, "did not answer as signals-search"):
+            with self.assertRaisesRegex(exchange_commands.h.FederationError, "did not answer as the discover index"):
                 self.purge_with(200, answer)
 
     def test_a_failed_purge_names_the_command_to_run_again(self):
-        with self.assertRaisesRegex(bluedots.h.FederationError, "purge --network-id exchange-b.local"):
+        with self.assertRaisesRegex(exchange_commands.h.FederationError, "purge --network-id exchange-b.local"):
             self.purge_with(503, None)
 
     def test_purge_is_a_command(self):
@@ -298,15 +310,15 @@ class Purge(unittest.TestCase):
         for name in ("publish", "verify", "refresh", "admit", "suspend"):
             sub = commands.add_parser(name)
             sub.set_defaults(run=lambda args: 0)
-        bluedots.extend(commands, th.o)
+        exchange_commands.extend(commands, th.o)
         args = parser.parse_args(["purge", "--network-id", "exchange-b.local"])
-        with unittest.mock.patch.object(bluedots, "purge") as purge:
-            self.assertEqual(bluedots.cmd_purge(args), 0)
+        with unittest.mock.patch.object(exchange_commands, "purge") as purge:
+            self.assertEqual(exchange_commands.cmd_purge(args), 0)
         purge.assert_called_once_with("exchange-b.local")
 
 
 class Http(unittest.TestCase):
-    """A JSON content type goes only with a body: signals-search refuses an
+    """A JSON content type goes only with a body: the discover index refuses an
     empty body declared as JSON, so a purge (DELETE) sent one got a 400."""
 
     def sent_headers(self, body):
@@ -322,8 +334,8 @@ class Http(unittest.TestCase):
             seen.update({k.lower(): v for k, v in request.header_items()})
             return Answer()
 
-        with unittest.mock.patch.object(bluedots.urllib.request, "urlopen", fake_urlopen):
-            bluedots._http_json("DELETE" if body is None else "POST", "http://s/x", body, {"x-api-key": "k"})
+        with unittest.mock.patch.object(exchange_commands.urllib.request, "urlopen", fake_urlopen):
+            exchange_commands._http_json("DELETE" if body is None else "POST", "http://s/x", body, {"x-api-key": "k"})
         return seen
 
     def test_no_body_sends_no_content_type(self):

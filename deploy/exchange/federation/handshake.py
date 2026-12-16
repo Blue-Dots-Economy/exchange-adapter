@@ -504,7 +504,7 @@ def cmd_publish(args):
     }
     if args.projection_ttl is not None:
         descriptor["projectionTtl"] = args.projection_ttl
-    # Blue Dots: the domains whose profiles this network shares only for owners
+    # Exchanges: the domains whose profiles this network shares only for owners
     # known to be adults. A peer stores copies of a domain it age-gates only
     # when this list names the domain they come from.
     gated = getattr(args, "age_gated_domains", None)
@@ -881,7 +881,7 @@ def main(argv=None):
     publish.add_argument("--revision", type=int, required=True,
                          help="descriptor revision; must increase on every republish")
     publish.add_argument("--operating-profile",
-                         default=os.environ.get("HANDSHAKE_OPERATING_PROFILE", "OAN/v0.1,Beckn/v2"),
+                         default=os.environ.get("HANDSHAKE_OPERATING_PROFILE") or "OAN/v0.1,Beckn/v2",
                          help="comma-separated version stack")
     publish.add_argument("--status", default="Active", choices=DESCRIPTOR_STATUSES,
                          help="what this network declares itself to be")
@@ -922,13 +922,13 @@ def main(argv=None):
     suspend.add_argument("--direction", required=True, choices=DIRECTIONS)
     suspend.set_defaults(run=cmd_suspend)
 
-    # Commands a deployment adds beside these, from bluedots.py when present.
+    # Commands a deployment adds beside these, from exchange_commands.py when present.
     try:
-        import bluedots
+        import exchange_commands
     except ImportError:
-        bluedots = None
-    if bluedots is not None:
-        bluedots.extend(commands, sys.modules[__name__])
+        exchange_commands = None
+    if exchange_commands is not None:
+        exchange_commands.extend(commands, sys.modules[__name__])
 
     args = parser.parse_args(argv)
     try:
