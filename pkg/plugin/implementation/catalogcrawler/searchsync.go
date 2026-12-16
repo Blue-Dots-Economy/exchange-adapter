@@ -136,7 +136,8 @@ func (c *networkCrawl) syncSources(ctx context.Context, network model.AdmittedNe
 
 // syncScope copies the packs stored under one scope in one run. A walk,
 // publish or mapping file that fails stops the run without complete, so
-// nothing is deleted; what was published stays until it expires.
+// nothing is deleted; what was published stays until it expires. So does a
+// run that skipped every record it was given.
 func (c *networkCrawl) syncScope(ctx context.Context, network model.AdmittedNetwork, scope model.ItemScope, packs []sourcePack) {
 	names := make([]string, len(packs))
 	for i, p := range packs {
@@ -151,6 +152,7 @@ func (c *networkCrawl) syncScope(ctx context.Context, network model.AdmittedNetw
 		Scope:            scope,
 	}
 	var tally syncTally
+	sent := 0
 
 	for _, p := range packs {
 		err := c.asker.discover(ctx, network.ForSourcePack(p.pack), c.intent, func(page []json.RawMessage) error {
@@ -160,6 +162,7 @@ func (c *networkCrawl) syncScope(ctx context.Context, network model.AdmittedNetw
 				return err
 			}
 			tally.pages++
+			sent += len(records)
 			req := run
 			req.Records = records
 			res, err := c.records.Publish(ctx, req)
@@ -174,6 +177,14 @@ func (c *networkCrawl) syncScope(ctx context.Context, network model.AdmittedNetw
 				"networkId", network.ID, "schemaPack", p.pack, "syncRunId", run.SyncRunID, "error", err)
 			return
 		}
+	}
+
+	// Every record skipped means a mapping or a record shape broke, not that the
+	// other exchange holds nothing: closing would delete every copy it still holds.
+	if sent == 0 && tally.skipped > 0 {
+		c.log.ErrorContext(ctx, "catalogcrawler: every record was skipped; sync not closed, nothing deleted",
+			"networkId", network.ID, "schemaPack", schemaPack, "syncRunId", run.SyncRunID, "skipped", tally.skipped)
+		return
 	}
 
 	final := run

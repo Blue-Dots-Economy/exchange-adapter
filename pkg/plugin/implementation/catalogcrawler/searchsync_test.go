@@ -156,6 +156,39 @@ func TestASyncThatStopsDeletesNothing(t *testing.T) {
 	}
 }
 
+func TestARunThatSkipsEveryRecordDeletesNothing(t *testing.T) {
+	t.Parallel()
+
+	// A record without its required text is skipped; a page of only those
+	// sends nothing, and closing the run would delete every copy B still holds.
+	broken := json.RawMessage(`{"item_id":"1","item_state":{}}`)
+	out := &recordingSink{}
+	crawl, _ := syncCrawl(pagesAsker{pages: [][]json.RawMessage{{broken, broken}}}, out, time.Hour)
+	if err := crawl.run(context.Background()); err != nil {
+		t.Fatalf("run() returned an unexpected error: %v", err)
+	}
+	for _, call := range out.calls {
+		if call.Complete {
+			t.Fatal("complete was sent after every record was skipped")
+		}
+	}
+}
+
+func TestARunOfAnExchangeWithNoRecordsStillCloses(t *testing.T) {
+	t.Parallel()
+
+	// Nothing skipped and nothing sent: the other exchange holds none, so the
+	// copies it no longer holds are deleted.
+	out := &recordingSink{}
+	crawl, _ := syncCrawl(pagesAsker{}, out, time.Hour)
+	if err := crawl.run(context.Background()); err != nil {
+		t.Fatalf("run() returned an unexpected error: %v", err)
+	}
+	if len(out.calls) != 1 || !out.calls[0].Complete {
+		t.Fatalf("publishes = %+v, want one closing call", out.calls)
+	}
+}
+
 func TestATtlSignalsSearchCannotKeepIsNotSynced(t *testing.T) {
 	t.Parallel()
 
