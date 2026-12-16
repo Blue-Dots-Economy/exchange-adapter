@@ -787,9 +787,14 @@ func (c *Client) CheckCrossNetworkRequester(ctx context.Context, caller, action 
 		return fmt.Errorf("could not check what we agreed with %s: %w", caller, err)
 	}
 	// No agreement is an ordinary participant -- a provider, our own deployment,
-	// or a caller signature validation will reject anyway. No federation rule
-	// applies to them.
+	// or a caller signature validation will reject anyway -- and no federation
+	// rule applies to its other actions. A discover is different: it asks for our
+	// records, which only an agreement to give gives.
 	if !agreed.Agreed() {
+		if action == discoverAction {
+			log.Infof(ctx, "OAN registry refusing %s: a discover from a network we have no agreement with", caller)
+			return refused(fmt.Errorf("%s is not a network we agreed to give to", caller))
+		}
 		return nil
 	}
 
