@@ -13,7 +13,7 @@ import (
 	"github.com/beckn-one/beckn-onix/pkg/model"
 )
 
-func TestSearchPublishSendsThePageWithTheKey(t *testing.T) {
+func TestIndexPublishSendsThePageWithTheKey(t *testing.T) {
 	t.Parallel()
 
 	var body, key, path string
@@ -24,7 +24,7 @@ func TestSearchPublishSendsThePageWithTheKey(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	res, err := NewSearchPublisher(srv.URL+"/", "adapter-key", time.Second).Publish(context.Background(), SearchPublish{
+	res, err := NewIndexPublisher(srv.URL+"/", "adapter-key", time.Second).Publish(context.Background(), IndexPublish{
 		SourceExchangeID: "b", SyncRunID: "r", TTLSeconds: 3600,
 		Scope: model.ItemScope{Network: "blue_dot", Domain: "provider", ItemType: "job_posting_1.0"}, Complete: true,
 	})
@@ -47,7 +47,7 @@ func TestSearchPublishSendsThePageWithTheKey(t *testing.T) {
 	}
 }
 
-func TestSearchPublishRefusalIsAnError(t *testing.T) {
+func TestIndexPublishRefusalIsAnError(t *testing.T) {
 	t.Parallel()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -56,7 +56,7 @@ func TestSearchPublishRefusalIsAnError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := NewSearchPublisher(srv.URL, "k", time.Second).Publish(context.Background(), SearchPublish{})
+	_, err := NewIndexPublisher(srv.URL, "k", time.Second).Publish(context.Background(), IndexPublish{})
 	if err == nil || !strings.Contains(err.Error(), "FORBIDDEN_CALLER") {
 		t.Errorf("err = %v, want the refusal", err)
 	}

@@ -168,12 +168,12 @@ func TestASizeThatIsNotANumberFallsBackToTheDefault(t *testing.T) {
 	}
 }
 
-func TestTheSignalsSearchSinkNeedsAnAddressAndAKey(t *testing.T) {
+func TestTheDiscoverIndexSinkNeedsAnAddressAndAKey(t *testing.T) {
 	t.Setenv("CRAWLER_TEST_SEARCH_KEY", "k")
 
 	withSink := func(extra map[string]string) map[string]string {
 		config := federationOn()
-		config[cfgFederationSink] = federationSinkSignalsSearch
+		config[cfgFederationSink] = federationSinkDiscoverIndex
 		for k, v := range extra {
 			config[k] = v
 		}
@@ -181,21 +181,21 @@ func TestTheSignalsSearchSinkNeedsAnAddressAndAKey(t *testing.T) {
 	}
 
 	cfg, err := federationConfigFrom(withSink(map[string]string{
-		cfgSignalsSearchURL: "http://search:3000", cfgSignalsSearchAPIKeyEnv: "CRAWLER_TEST_SEARCH_KEY",
+		cfgDiscoverIndexURL: "http://search:3000", cfgDiscoverIndexAPIKeyEnv: "CRAWLER_TEST_SEARCH_KEY",
 	}))
-	if err != nil || !cfg.toSignalsSearch() || cfg.signalsSearchKey != "k" {
-		t.Fatalf("federationConfigFrom() = %+v, %v; want the signals-search sink with its key", cfg, err)
+	if err != nil || !cfg.toDiscoverIndex() || cfg.discoverIndexKey != "k" {
+		t.Fatalf("federationConfigFrom() = %+v, %v; want the discover index sink with its key", cfg, err)
 	}
 	for name, config := range map[string]map[string]string{
-		"no address": withSink(map[string]string{cfgSignalsSearchAPIKeyEnv: "CRAWLER_TEST_SEARCH_KEY"}),
-		"no key":     withSink(map[string]string{cfgSignalsSearchURL: "http://search:3000", cfgSignalsSearchAPIKeyEnv: "CRAWLER_TEST_UNSET"}),
+		"no address": withSink(map[string]string{cfgDiscoverIndexAPIKeyEnv: "CRAWLER_TEST_SEARCH_KEY"}),
+		"no key":     withSink(map[string]string{cfgDiscoverIndexURL: "http://search:3000", cfgDiscoverIndexAPIKeyEnv: "CRAWLER_TEST_UNSET"}),
 		"unknown":    func() map[string]string { c := federationOn(); c[cfgFederationSink] = "kafka"; return c }(),
 	} {
 		if _, err := federationConfigFrom(config); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	if cfg, err := federationConfigFrom(federationOn()); err != nil || cfg.toSignalsSearch() {
+	if cfg, err := federationConfigFrom(federationOn()); err != nil || cfg.toDiscoverIndex() {
 		t.Errorf("default sink = %+v, %v; want beckn", cfg, err)
 	}
 }
@@ -203,9 +203,9 @@ func TestTheSignalsSearchSinkNeedsAnAddressAndAKey(t *testing.T) {
 func TestDiscoveryPushUrlIsNeededOnlyWhenBecknCatalogsAreSent(t *testing.T) {
 	t.Parallel()
 
-	search := federationConfig{enabled: true, sink: federationSinkSignalsSearch}
+	search := federationConfig{enabled: true, sink: federationSinkDiscoverIndex}
 	if needsDiscoveryURL(map[string]string{}, search) {
-		t.Error("a signals-search-only crawler was asked for discoveryPushUrl")
+		t.Error("a discover-index-only crawler was asked for discoveryPushUrl")
 	}
 	if !needsDiscoveryURL(map[string]string{cfgNetworks: "x"}, search) {
 		t.Error("index crawling without discoveryPushUrl was allowed")

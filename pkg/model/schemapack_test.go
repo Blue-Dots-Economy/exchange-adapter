@@ -2,7 +2,7 @@ package model
 
 import "testing"
 
-func TestABlueDotsPackReadsAsItsScope(t *testing.T) {
+func TestAScopedPackReadsAsItsScope(t *testing.T) {
 	t.Parallel()
 
 	for pack, want := range map[string]ItemScope{

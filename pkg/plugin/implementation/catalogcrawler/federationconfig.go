@@ -29,10 +29,10 @@ const (
 	cfgFederationRefreshFor = "federationRefresh."
 
 	// Where a sync's pages go: Beckn catalog/publish (upstream), or this
-	// exchange's signals-search /v1/publish (Blue Dots).
+	// exchange's discover index /v1/publish.
 	cfgFederationSink         = "federationSink"
-	cfgSignalsSearchURL       = "signalsSearchUrl"
-	cfgSignalsSearchAPIKeyEnv = "signalsSearchApiKeyEnv" // the environment variable holding the key
+	cfgDiscoverIndexURL       = "discoverIndexUrl"
+	cfgDiscoverIndexAPIKeyEnv = "discoverIndexApiKeyEnv" // the environment variable holding the key
 )
 
 // Values of signingKeyFrom.
@@ -44,7 +44,7 @@ const (
 // Values of federationSink.
 const (
 	federationSinkBeckn         = "beckn"
-	federationSinkSignalsSearch = "signalsSearch"
+	federationSinkDiscoverIndex = "discoverIndex"
 )
 
 // DefaultFederationRefresh is how often networks are asked when nothing says
@@ -68,14 +68,14 @@ type federationConfig struct {
 	refreshBy          map[string]time.Duration
 	pageSize           int
 
-	sink             string // federationSinkBeckn or federationSinkSignalsSearch
-	signalsSearchURL string
-	signalsSearchKey string
+	sink             string // federationSinkBeckn or federationSinkDiscoverIndex
+	discoverIndexURL string
+	discoverIndexKey string
 }
 
-// toSignalsSearch reports whether pages go to signals-search.
-func (cfg federationConfig) toSignalsSearch() bool {
-	return cfg.enabled && cfg.sink == federationSinkSignalsSearch
+// toDiscoverIndex reports whether pages go to the discover index.
+func (cfg federationConfig) toDiscoverIndex() bool {
+	return cfg.enabled && cfg.sink == federationSinkDiscoverIndex
 }
 
 // federationConfigFrom reads the federation half of the crawler's config.
@@ -112,10 +112,10 @@ func federationConfigFrom(config map[string]string) (federationConfig, error) {
 		return federationConfig{}, err
 	}
 	cfg.refreshBy = refreshBy
-	if cfg.sink == federationSinkSignalsSearch {
-		cfg.signalsSearchURL = strings.TrimSpace(config[cfgSignalsSearchURL])
-		if env := strings.TrimSpace(config[cfgSignalsSearchAPIKeyEnv]); env != "" {
-			cfg.signalsSearchKey = strings.TrimSpace(os.Getenv(env))
+	if cfg.sink == federationSinkDiscoverIndex {
+		cfg.discoverIndexURL = strings.TrimSpace(config[cfgDiscoverIndexURL])
+		if env := strings.TrimSpace(config[cfgDiscoverIndexAPIKeyEnv]); env != "" {
+			cfg.discoverIndexKey = strings.TrimSpace(os.Getenv(env))
 		}
 	}
 
@@ -148,18 +148,18 @@ func (cfg federationConfig) usable() error {
 	}
 	switch cfg.sink {
 	case federationSinkBeckn:
-	case federationSinkSignalsSearch:
-		if cfg.signalsSearchURL == "" {
+	case federationSinkDiscoverIndex:
+		if cfg.discoverIndexURL == "" {
 			return fmt.Errorf("catalogcrawler: config %q is required when %q is %q",
-				cfgSignalsSearchURL, cfgFederationSink, federationSinkSignalsSearch)
+				cfgDiscoverIndexURL, cfgFederationSink, federationSinkDiscoverIndex)
 		}
-		if cfg.signalsSearchKey == "" {
+		if cfg.discoverIndexKey == "" {
 			return fmt.Errorf("catalogcrawler: config %q must name a set environment variable when %q is %q",
-				cfgSignalsSearchAPIKeyEnv, cfgFederationSink, federationSinkSignalsSearch)
+				cfgDiscoverIndexAPIKeyEnv, cfgFederationSink, federationSinkDiscoverIndex)
 		}
 	default:
 		return fmt.Errorf("catalogcrawler: config %q is %q; want %q or %q",
-			cfgFederationSink, cfg.sink, federationSinkBeckn, federationSinkSignalsSearch)
+			cfgFederationSink, cfg.sink, federationSinkBeckn, federationSinkDiscoverIndex)
 	}
 	_, err := parseIntent(cfg.intent)
 	return err

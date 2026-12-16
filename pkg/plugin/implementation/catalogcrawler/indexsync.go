@@ -1,6 +1,6 @@
 package catalogcrawler
 
-// searchsync.go — one pack's sync into this exchange's signals-search: walk the
+// indexsync.go — one pack's sync into this exchange's discover index: walk the
 // other exchange's records page by page, publish each page under one run, and
 // send complete only when the whole walk and every publish succeeded.
 
@@ -18,15 +18,15 @@ import (
 	"github.com/google/uuid"
 )
 
-// signals-search's bounds on ttlSeconds.
+// the discover index's bounds on ttlSeconds.
 const (
 	minSearchTTL = 60 * time.Second
 	maxSearchTTL = 30 * 24 * time.Hour
 )
 
-// recordSink is where a sync publishes: this exchange's signals-search.
+// recordSink is where a sync publishes: this exchange's discover index.
 type recordSink interface {
-	Publish(ctx context.Context, req sink.SearchPublish) (sink.SearchResult, error)
+	Publish(ctx context.Context, req sink.IndexPublish) (sink.IndexResult, error)
 }
 
 // syncTally counts one pack's run for its log line.
@@ -34,16 +34,16 @@ type syncTally struct {
 	pages, accepted, unchanged, deleted, rejected, skipped int
 }
 
-func (t *syncTally) add(res sink.SearchResult) {
+func (t *syncTally) add(res sink.IndexResult) {
 	t.accepted += res.Accepted
 	t.unchanged += res.Unchanged
 	t.deleted += res.Deleted
 	t.rejected += len(res.Rejected)
 }
 
-// published counts a publish's answer and logs each record signals-search
+// published counts a publish's answer and logs each record the discover index
 // refused, with its reason, so a rejection can be traced from the log alone.
-func (c *networkCrawl) published(ctx context.Context, networkID string, tally *syncTally, res sink.SearchResult) {
+func (c *networkCrawl) published(ctx context.Context, networkID string, tally *syncTally, res sink.IndexResult) {
 	tally.add(res)
 	for _, r := range res.Rejected {
 		c.log.WarnContext(ctx, "catalogcrawler: record rejected",
@@ -69,7 +69,7 @@ type sourcePack struct {
 func (c *networkCrawl) resolvePack(ctx context.Context, network model.AdmittedNetwork, pack string) (sourcePack, bool) {
 	scope, ok := model.ItemScopeOfPack(pack)
 	if !ok {
-		c.log.ErrorContext(ctx, "catalogcrawler: a source pack is not a Blue Dots pack, not synced",
+		c.log.ErrorContext(ctx, "catalogcrawler: a source pack is not a scoped schema pack, not synced",
 			"networkId", network.ID, "schemaPack", pack)
 		return sourcePack{}, false
 	}
@@ -81,7 +81,7 @@ func (c *networkCrawl) resolvePack(ctx context.Context, network model.AdmittedNe
 		if strings.TrimSpace(m.MapTo) != "" {
 			target, ok := model.ItemScopeOfPack(m.MapTo)
 			if !ok {
-				c.log.ErrorContext(ctx, "catalogcrawler: a mapping's mapTo is not a Blue Dots pack, not synced",
+				c.log.ErrorContext(ctx, "catalogcrawler: a mapping's mapTo is not a scoped schema pack, not synced",
 					"networkId", network.ID, "schemaPack", pack, "mapTo", m.MapTo)
 				return sourcePack{}, false
 			}
@@ -109,7 +109,7 @@ func (c *networkCrawl) resolvePack(ctx context.Context, network model.AdmittedNe
 // still holds, never the other pack's.
 func (c *networkCrawl) syncSources(ctx context.Context, network model.AdmittedNetwork, packs []string) {
 	if network.ProjectionTTL < minSearchTTL || network.ProjectionTTL > maxSearchTTL {
-		c.log.ErrorContext(ctx, "catalogcrawler: projectionTtl is outside what signals-search keeps (60 s to 30 days), not synced",
+		c.log.ErrorContext(ctx, "catalogcrawler: projectionTtl is outside what the discover index keeps (60 s to 30 days), not synced",
 			"networkId", network.ID, "projectionTtl", network.ProjectionTTL)
 		return
 	}
@@ -145,7 +145,7 @@ func (c *networkCrawl) syncScope(ctx context.Context, network model.AdmittedNetw
 	}
 	schemaPack := strings.Join(names, ",")
 
-	run := sink.SearchPublish{
+	run := sink.IndexPublish{
 		SourceExchangeID: network.ID,
 		SyncRunID:        uuid.NewString(),
 		TTLSeconds:       int(network.ProjectionTTL / time.Second),
@@ -202,7 +202,7 @@ func (c *networkCrawl) syncScope(ctx context.Context, network model.AdmittedNetw
 		"deleted", tally.deleted, "rejected", tally.rejected, "skipped", tally.skipped)
 }
 
-// requiredRecordText are the fields signals-search refuses a whole page
+// requiredRecordText are the fields the discover index refuses a whole page
 // without. A record missing one is skipped here, so one bad record does not
 // cost the page.
 var requiredRecordText = []string{

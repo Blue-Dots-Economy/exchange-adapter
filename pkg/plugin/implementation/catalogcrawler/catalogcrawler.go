@@ -230,7 +230,7 @@ func (Provider) New(ctx context.Context, registry definition.RegistryLookup, met
 	var crawl *networkCrawl
 	if federationCfg.enabled {
 		var pages catalogSink = snk
-		if federationCfg.toSignalsSearch() {
+		if federationCfg.toDiscoverIndex() {
 			pages = nil
 		}
 		crawl, err = newNetworkCrawlFrom(ctx, federationCfg, registry, pages, log)
@@ -238,9 +238,9 @@ func (Provider) New(ctx context.Context, registry definition.RegistryLookup, met
 			close()
 			return nil, nil, err
 		}
-		if federationCfg.toSignalsSearch() {
-			crawl.records = sink.NewSearchPublisher(federationCfg.signalsSearchURL,
-				federationCfg.signalsSearchKey, federationCfg.timeout)
+		if federationCfg.toDiscoverIndex() {
+			crawl.records = sink.NewIndexPublisher(federationCfg.discoverIndexURL,
+				federationCfg.discoverIndexKey, federationCfg.timeout)
 			mapper, closeMapper, err := jsonmapper.New(ctx, &jsonmapper.Config{})
 			if err != nil {
 				close()
@@ -651,12 +651,12 @@ func int64Or(s string, def int64) int64 {
 
 // needsDiscoveryURL reports whether anything configured sends Beckn catalogs:
 // index crawling, publish pipelines, or a network crawl publishing to Beckn.
-// A crawler that only syncs into signals-search sends none.
+// A crawler that only syncs into the discover index sends none.
 func needsDiscoveryURL(config map[string]string, federation federationConfig) bool {
 	for _, key := range []string{cfgNetworks, cfgStaticIndexURLs, cfgPublishPipelines} {
 		if strings.TrimSpace(config[key]) != "" {
 			return true
 		}
 	}
-	return !federation.toSignalsSearch()
+	return !federation.toDiscoverIndex()
 }

@@ -5,15 +5,15 @@ import (
 	"strings"
 )
 
-// ItemScope is what one Blue Dots schema pack covers: a network, a domain and
-// an item type, as signals-search names them.
+// ItemScope is what one scoped schema pack covers: a network, a domain and
+// an item type, as the discover index names them.
 type ItemScope struct {
 	Network  string `json:"item_network"`
 	Domain   string `json:"item_domain"`
 	ItemType string `json:"item_type"`
 }
 
-// ItemScopeOfPack reads the scope from a Blue Dots pack URL,
+// ItemScopeOfPack reads the scope from a scoped pack URL,
 // …/schemas/<network>/<domain>/<item_type>/<file>. False when the URL has no
 // such path.
 func ItemScopeOfPack(pack string) (ItemScope, bool) {

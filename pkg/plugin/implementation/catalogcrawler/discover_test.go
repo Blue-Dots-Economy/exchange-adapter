@@ -657,7 +657,7 @@ func TestThePageIsAskedForInTheSignedBody(t *testing.T) {
 		t.Errorf("scope = %v, want none: the receiver's Adapter key makes it a sync", message["scope"])
 	}
 	if _, old := message["limit"]; old {
-		t.Error("limit is also sent at message level; signals-search reads only pagination")
+		t.Error("limit is also sent at message level; the discover index reads only pagination")
 	}
 }
 

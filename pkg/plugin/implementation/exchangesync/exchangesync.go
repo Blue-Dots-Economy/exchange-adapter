@@ -1,13 +1,13 @@
 // Package exchangesync answers another exchange's sync discover from this
-// exchange's signals-search.
+// exchange's discover index.
 //
 // It runs on the receiver after validateSign and checkCrossNetworkRequester, so
 // the sender is known and the schema pack it names is one its agreement covers.
-// The message between exchanges is already a signals-search sync request, so
-// nothing is translated: the step builds signals-search's context from the
+// The message between exchanges is already a discover index sync request, so
+// nothing is translated: the step builds the discover index's context from the
 // checked pack, calls /v2/discover with the Adapter's key and message.sync
-// (signals-search answers with this exchange's own shareable records, and
-// refuses a sync to any other key) and returns signals-search's message
+// (the discover index answers with this exchange's own shareable records, and
+// refuses a sync to any other key) and returns the discover index's message
 // unchanged for signAck to sign. An answer that is not a sync is never passed on.
 package exchangesync
 
@@ -39,27 +39,27 @@ const (
 
 // Config is the step's settings, read from the plugin config map.
 type Config struct {
-	SignalsSearchURL string        // base URL of this exchange's signals-search
-	APIKey           string        // the Adapter's signals-search key
-	Timeout          time.Duration // one call to signals-search
+	DiscoverIndexURL string        // base URL of this exchange's discover index
+	APIKey           string        // the Adapter's discover index key
+	Timeout          time.Duration // one call to the discover index
 }
 
 // ConfigFrom reads the plugin config. The key is taken from the environment
 // variable the config names, so it never sits in a config file.
 func ConfigFrom(config map[string]string) (Config, error) {
 	cfg := Config{
-		SignalsSearchURL: strings.TrimRight(strings.TrimSpace(config["signalsSearchUrl"]), "/"),
+		DiscoverIndexURL: strings.TrimRight(strings.TrimSpace(config["discoverIndexUrl"]), "/"),
 		Timeout:          defaultTimeout,
 	}
-	if cfg.SignalsSearchURL == "" {
-		return Config{}, errors.New("exchangeSync: config \"signalsSearchUrl\" is required")
+	if cfg.DiscoverIndexURL == "" {
+		return Config{}, errors.New("exchangeSync: config \"discoverIndexUrl\" is required")
 	}
-	if parsed, err := url.Parse(cfg.SignalsSearchURL); err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return Config{}, fmt.Errorf("exchangeSync: signalsSearchUrl %q is not an address", cfg.SignalsSearchURL)
+	if parsed, err := url.Parse(cfg.DiscoverIndexURL); err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return Config{}, fmt.Errorf("exchangeSync: discoverIndexUrl %q is not an address", cfg.DiscoverIndexURL)
 	}
-	env := strings.TrimSpace(config["signalsSearchApiKeyEnv"])
+	env := strings.TrimSpace(config["discoverIndexApiKeyEnv"])
 	if env == "" {
-		return Config{}, errors.New("exchangeSync: config \"signalsSearchApiKeyEnv\" is required")
+		return Config{}, errors.New("exchangeSync: config \"discoverIndexApiKeyEnv\" is required")
 	}
 	cfg.APIKey = strings.TrimSpace(os.Getenv(env))
 	if cfg.APIKey == "" {
@@ -116,7 +116,7 @@ func (s *Step) Run(ctx *model.StepContext) error {
 	}
 	answer, err := s.search(ctx, body)
 	if err != nil {
-		log.Errorf(ctx, err, "exchangeSync: signals-search did not answer a sync")
+		log.Errorf(ctx, err, "exchangeSync: the discover index did not answer a sync")
 		return model.NewCodedErr(http.StatusBadGateway, "NET_DOWNSTREAM_UNAVAILABLE",
 			errors.New("this exchange could not read its records"))
 	}
@@ -144,12 +144,12 @@ func scopeOf(schemaContext any) (model.ItemScope, error) {
 	pack, _ := list[0].(string)
 	scope, ok := model.ItemScopeOfPack(pack)
 	if !ok {
-		return model.ItemScope{}, fmt.Errorf("schema pack %q is not a Blue Dots pack (…/schemas/<network>/<domain>/<item_type>/…)", pack)
+		return model.ItemScope{}, fmt.Errorf("schema pack %q is not a scoped pack (…/schemas/<network>/<domain>/<item_type>/…)", pack)
 	}
 	return scope, nil
 }
 
-// searchBody is the signals-search sync request: message.sync asks for the
+// searchBody is the discover index sync request: message.sync asks for the
 // sync explicitly. The sender's intent is never passed on: a sync ignores it,
 // and a request that were answered as a search must not be shaped by the sender.
 func searchBody(messageID string, scope model.ItemScope, pagination json.RawMessage) ([]byte, error) {
@@ -174,9 +174,9 @@ func searchBody(messageID string, scope model.ItemScope, pagination json.RawMess
 	})
 }
 
-// search calls signals-search and returns its message.
+// search calls the discover index and returns its message.
 func (s *Step) search(ctx context.Context, body []byte) (json.RawMessage, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.SignalsSearchURL+discoverPath, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.DiscoverIndexURL+discoverPath, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -212,7 +212,7 @@ func (s *Step) search(ctx context.Context, body []byte) (json.RawMessage, error)
 
 // checkSyncAnswer refuses a message that is not a sync answer: a search
 // answer (meta.sort_applied, records with their owner) must never reach
-// another exchange, whatever signals-search was configured to do.
+// another exchange, whatever the discover index was configured to do.
 func checkSyncAnswer(message json.RawMessage) error {
 	var page struct {
 		Items []map[string]json.RawMessage `json:"items"`

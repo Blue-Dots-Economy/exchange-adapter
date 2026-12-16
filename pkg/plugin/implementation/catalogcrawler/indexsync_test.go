@@ -18,16 +18,16 @@ const syncJobsPack = "https://b.oan.local/schemas/blue_dot/provider/job_posting_
 
 // recordingSink keeps every publish, and fails the publish numbered failAt (1-based).
 type recordingSink struct {
-	calls  []sink.SearchPublish
+	calls  []sink.IndexPublish
 	failAt int
 }
 
-func (s *recordingSink) Publish(_ context.Context, req sink.SearchPublish) (sink.SearchResult, error) {
+func (s *recordingSink) Publish(_ context.Context, req sink.IndexPublish) (sink.IndexResult, error) {
 	s.calls = append(s.calls, req)
 	if len(s.calls) == s.failAt {
-		return sink.SearchResult{}, errors.New("signals-search down")
+		return sink.IndexResult{}, errors.New("discover index down")
 	}
-	return sink.SearchResult{Accepted: len(req.Records)}, nil
+	return sink.IndexResult{Accepted: len(req.Records)}, nil
 }
 
 // pagesAsker hands over its pages one by one, then ends with err.
@@ -189,7 +189,7 @@ func TestARunOfAnExchangeWithNoRecordsStillCloses(t *testing.T) {
 	}
 }
 
-func TestATtlSignalsSearchCannotKeepIsNotSynced(t *testing.T) {
+func TestATtlTheIndexCannotKeepIsNotSynced(t *testing.T) {
 	t.Parallel()
 
 	for _, ttl := range []time.Duration{30 * time.Second, 31 * 24 * time.Hour} {
@@ -220,14 +220,14 @@ func TestRecordsTakeTheRunsScopeAndBadOnesAreSkipped(t *testing.T) {
 	}
 }
 
-// rejectingSink refuses one record of every page, giving signals-search's reason.
+// rejectingSink refuses one record of every page, giving the discover index's reason.
 type rejectingSink struct{}
 
-func (rejectingSink) Publish(_ context.Context, req sink.SearchPublish) (sink.SearchResult, error) {
+func (rejectingSink) Publish(_ context.Context, req sink.IndexPublish) (sink.IndexResult, error) {
 	if len(req.Records) == 0 {
-		return sink.SearchResult{}, nil
+		return sink.IndexResult{}, nil
 	}
-	return sink.SearchResult{Accepted: len(req.Records) - 1, Rejected: []sink.SearchRejection{
+	return sink.IndexResult{Accepted: len(req.Records) - 1, Rejected: []sink.IndexRejection{
 		{ItemID: "3", Reason: "SCHEMA_INVALID", Fields: []string{"natureOfJob: required"}},
 	}}, nil
 }

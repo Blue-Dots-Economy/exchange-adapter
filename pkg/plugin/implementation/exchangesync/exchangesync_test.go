@@ -28,7 +28,7 @@ func discoverFrom(schemaContext []string, message string) []byte {
 	return body
 }
 
-// fakeSearch records the request signals-search received and answers with reply.
+// fakeSearch records the request the discover index received and answers with reply.
 type fakeSearch struct {
 	got    map[string]any
 	key    string
@@ -53,7 +53,7 @@ func newFakeSearch(t *testing.T, status int, reply string) *fakeSearch {
 }
 
 func stepFor(f *fakeSearch) *Step {
-	return New(Config{SignalsSearchURL: f.srv.URL, APIKey: "adapter-key", Timeout: 2 * time.Second})
+	return New(Config{DiscoverIndexURL: f.srv.URL, APIKey: "adapter-key", Timeout: 2 * time.Second})
 }
 
 func run(s *Step, body []byte) (*model.StepContext, error) {
@@ -63,7 +63,7 @@ func run(s *Step, body []byte) (*model.StepContext, error) {
 
 const syncAnswer = `{"context":{"messageId":"m-1"},"message":{"items":[{"item_id":"b1","item_type":"job_posting_1.0"}],"meta":{"total":1,"limit":100,"offset":0}}}`
 
-func TestASyncDiscoverIsAnsweredFromSignalsSearch(t *testing.T) {
+func TestASyncDiscoverIsAnsweredFromTheDiscoverIndex(t *testing.T) {
 	f := newFakeSearch(t, http.StatusOK, syncAnswer)
 	ctx, err := run(stepFor(f), discoverFrom([]string{jobPack},
 		`{"intent":{},"pagination":{"limit":100,"offset":200},"scope":{"purpose":"user"}}`))
@@ -78,7 +78,7 @@ func TestASyncDiscoverIsAnsweredFromSignalsSearch(t *testing.T) {
 	want := map[string]any{"messageId": "m-1", "networkId": "blue_dot", "domain": "provider", "itemType": "job_posting_1.0"}
 	for k, v := range want {
 		if sent[k] != v {
-			t.Errorf("signals-search context.%s = %v, want %v", k, sent[k], v)
+			t.Errorf("the discover index context.%s = %v, want %v", k, sent[k], v)
 		}
 	}
 	message := f.got["message"].(map[string]any)
@@ -101,7 +101,7 @@ func TestASyncDiscoverIsAnsweredFromSignalsSearch(t *testing.T) {
 		t.Errorf("answer context = %v, want on_discover from B to A in the same transaction", answer.Context)
 	}
 	if string(answer.Message) != `{"items":[{"item_id":"b1","item_type":"job_posting_1.0"}],"meta":{"total":1,"limit":100,"offset":0}}` {
-		t.Errorf("answer message = %s, want signals-search's message unchanged", answer.Message)
+		t.Errorf("answer message = %s, want the discover index's message unchanged", answer.Message)
 	}
 }
 
@@ -114,12 +114,12 @@ func TestOtherActionsAreLeftToLaterSteps(t *testing.T) {
 	}
 }
 
-func TestASyncMustNameExactlyOneBlueDotsPack(t *testing.T) {
+func TestASyncMustNameExactlyOneScopedPack(t *testing.T) {
 	for name, packs := range map[string][]string{
-		"none":          nil,
-		"two":           {jobPack, "https://exchange-b.local/schemas/blue_dot/seeker/profile_1.0/context.jsonld"},
-		"not blue dots": {"https://openagrinet.github.io/network-specs/schema/WeatherObservation/v0.1/context.jsonld"},
-		"too short":     {"https://exchange-b.local/schemas/blue_dot/provider"},
+		"none":       nil,
+		"two":        {jobPack, "https://exchange-b.local/schemas/blue_dot/seeker/profile_1.0/context.jsonld"},
+		"not scoped": {"https://openagrinet.github.io/network-specs/schema/WeatherObservation/v0.1/context.jsonld"},
+		"too short":  {"https://exchange-b.local/schemas/blue_dot/provider"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFakeSearch(t, http.StatusOK, syncAnswer)
@@ -129,7 +129,7 @@ func TestASyncMustNameExactlyOneBlueDotsPack(t *testing.T) {
 				t.Errorf("err = %v, want a 400", err)
 			}
 			if f.path != "" {
-				t.Error("signals-search was called for a refused sync")
+				t.Error("the discover index was called for a refused sync")
 			}
 		})
 	}
@@ -170,7 +170,7 @@ func TestASearchAnswerIsNeverPassedOn(t *testing.T) {
 	}
 }
 
-func TestASignalsSearchFailureIsABadGateway(t *testing.T) {
+func TestADiscoverIndexFailureIsABadGateway(t *testing.T) {
 	f := newFakeSearch(t, http.StatusForbidden, `{"error":"FORBIDDEN"}`)
 	ctx, err := run(stepFor(f), discoverFrom([]string{jobPack}, `{"intent":{}}`))
 	var coded *model.CodedErr
@@ -191,17 +191,17 @@ func TestPacksReadAsTheirScope(t *testing.T) {
 
 func TestConfigNeedsAnAddressAndAKey(t *testing.T) {
 	t.Setenv("SYNC_TEST_KEY", "k")
-	if _, err := ConfigFrom(map[string]string{"signalsSearchApiKeyEnv": "SYNC_TEST_KEY"}); err == nil {
-		t.Error("no signalsSearchUrl accepted")
+	if _, err := ConfigFrom(map[string]string{"discoverIndexApiKeyEnv": "SYNC_TEST_KEY"}); err == nil {
+		t.Error("no discoverIndexUrl accepted")
 	}
-	if _, err := ConfigFrom(map[string]string{"signalsSearchUrl": "http://s:3000"}); err == nil {
-		t.Error("no signalsSearchApiKeyEnv accepted")
+	if _, err := ConfigFrom(map[string]string{"discoverIndexUrl": "http://s:3000"}); err == nil {
+		t.Error("no discoverIndexApiKeyEnv accepted")
 	}
-	if _, err := ConfigFrom(map[string]string{"signalsSearchUrl": "http://s:3000", "signalsSearchApiKeyEnv": "SYNC_TEST_UNSET"}); err == nil {
+	if _, err := ConfigFrom(map[string]string{"discoverIndexUrl": "http://s:3000", "discoverIndexApiKeyEnv": "SYNC_TEST_UNSET"}); err == nil {
 		t.Error("an empty key accepted")
 	}
-	cfg, err := ConfigFrom(map[string]string{"signalsSearchUrl": "http://s:3000/", "signalsSearchApiKeyEnv": "SYNC_TEST_KEY", "timeoutSeconds": "3"})
-	if err != nil || cfg.SignalsSearchURL != "http://s:3000" || cfg.APIKey != "k" || cfg.Timeout != 3*time.Second {
+	cfg, err := ConfigFrom(map[string]string{"discoverIndexUrl": "http://s:3000/", "discoverIndexApiKeyEnv": "SYNC_TEST_KEY", "timeoutSeconds": "3"})
+	if err != nil || cfg.DiscoverIndexURL != "http://s:3000" || cfg.APIKey != "k" || cfg.Timeout != 3*time.Second {
 		t.Errorf("ConfigFrom() = %+v, %v", cfg, err)
 	}
 }

@@ -57,7 +57,7 @@ type catalogSink interface {
 type networkCrawl struct {
 	asker networkAsker
 	sink  catalogSink
-	// records, when set, takes each page to signals-search in place of sink.
+	// records, when set, takes each page to the discover index in place of sink.
 	records recordSink
 	// mapper converts records through an agreed mapping file.
 	mapper definition.Mapper
@@ -226,7 +226,7 @@ func newNetworkCrawlFrom(ctx context.Context, cfg federationConfig, registry def
 		keyID:      cfg.keyID,
 		// The key manager arrives later, through UseKeyManager.
 		keysFromKeyManager: cfg.keysFromKeyManager,
-		discoverIndex:      cfg.toSignalsSearch(),
+		discoverIndex:      cfg.toDiscoverIndex(),
 		timeout:            cfg.timeout,
 		pageSize:           cfg.pageSize,
 	}, log)
