@@ -35,7 +35,7 @@ func HealthHandler(w http.ResponseWriter, r *http.Request) {
 
 	response := healthCheckResponse{
 		Status:  "ok",
-		Service: "beckn-adapter",
+		Service: serviceName,
 		Build: buildInfo{
 			Version:      version.Version,
 			GitCommit:    version.GitCommit,

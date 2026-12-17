@@ -1,0 +1,57 @@
+# This exchange's front door, for other exchanges to reach. Based on
+# the copied federation server block; see deploy/exchange/federation/SOURCE.
+#
+# It answers on the exchange id, because that is the only name another
+# exchange knows us by. Rendered by the nginx image's envsubst at start.
+
+server {
+    listen 443 ssl;
+    server_name ${EXCHANGE_ID};
+
+    # Signed by the shared local CA, which the other exchange trusts by path.
+    ssl_certificate     ${TLS_DIR}/server.crt;
+    ssl_certificate_key ${TLS_DIR}/server.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    # The published documents, served as files written by `handshake.py publish`.
+    location = ${DESCRIPTOR_PATH} {
+        alias /srv/pub/.well-known/${DESCRIPTOR_FILE};
+        default_type application/json;
+        add_header Cache-Control "no-cache";
+    }
+    location = /.well-known/jwks.json {
+        alias /srv/pub/.well-known/jwks.json;
+        default_type application/json;
+        add_header Cache-Control "no-cache";
+    }
+    location = /.well-known/schema-packs.json {
+        alias /srv/pub/.well-known/schema-packs.json;
+        default_type application/json;
+        add_header Cache-Control "no-cache";
+    }
+
+    # Item schemas, written by `handshake.py publish` from signals.
+    location /schemas/ {
+        alias /srv/pub/schemas/;
+        types { application/yaml yaml; application/ld+json jsonld; }
+        default_type application/octet-stream;
+        add_header Cache-Control "no-cache";
+    }
+
+    # Mapping files the Operator places in deploy/exchange/mappings/<exchangeId>/.
+    location /mappings/ {
+        alias /srv/mappings/;
+        types { application/yaml yaml; }
+        default_type application/octet-stream;
+        add_header Cache-Control "no-cache";
+    }
+
+    # Where another exchange sends its signed discover: the adapter's receiver.
+    location = /discover {
+        proxy_pass http://${ADAPTER_UPSTREAM}/exchange/v1/receiver/discover;
+        include /etc/nginx/federation/headers.inc;
+    }
+
+    # Anything else is not part of the contract.
+    location / { return 404; }
+}

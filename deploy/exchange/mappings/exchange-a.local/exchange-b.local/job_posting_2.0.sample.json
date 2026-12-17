@@ -1,0 +1,9 @@
+{"item_network":"blue_dot","item_domain":"provider","item_type":"job_posting_2.0",
+ "item_id":"b2000000-0000-4000-8000-000000000001",
+ "item_state":{"jobRole":"Welder","employerName":"Mysuru Fabricators","employmentType":"FULL_TIME",
+   "numberOfOpenings":2,"salary":{"min":15000,"max":22000,"currency":"INR"},"sector":"PRIVATE",
+   "contactPersonName":"R***","workLocation":"M***"},
+ "item_locations":[{"lat":12.31,"lng":76.65}],"item_instance_url":"https://exchange-b.local/items/1",
+ "item_schema_url":"https://exchange-b.local/schemas/blue_dot/provider/job_posting_2.0/attributes.yaml",
+ "created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:00:00Z","lifecycle_status":"live",
+ "exchange_id":"exchange-b.local"}

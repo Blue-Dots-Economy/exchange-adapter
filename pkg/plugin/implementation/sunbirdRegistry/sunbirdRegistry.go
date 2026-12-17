@@ -243,17 +243,18 @@ type federationRole struct {
 	Requester *federationDirection `json:"requester"`
 }
 
-// federationDirection is one agreed direction. Only the packs are read here;
-// the rest of the record is for whoever admitted the network.
+// federationDirection is one agreed direction. The packs, and on a source the
+// mappings, are read here; the rest of the record is for whoever admitted the network.
 type federationDirection struct {
-	SchemaPacks []string `json:"schemaPacks"`
+	SchemaPacks    []string              `json:"schemaPacks"`
+	SchemaMappings []model.SchemaMapping `json:"schemaMappings"`
 }
 
 func (d *federationDirection) agreed() *model.FederationDirection {
 	if d == nil {
 		return nil
 	}
-	return &model.FederationDirection{SchemaPacks: d.SchemaPacks}
+	return &model.FederationDirection{SchemaPacks: d.SchemaPacks, SchemaMappings: d.SchemaMappings}
 }
 
 // agreed is what this record says we agreed, in the shape the rest of the
@@ -540,7 +541,7 @@ func (c *Client) search(ctx context.Context, tracer trace.Tracer, participantID,
 	// soft-deleted record sharing the participantId.
 	for _, record := range records {
 		for _, k := range record.Keys {
-			if k.OSID != keyID {
+			if !k.matches(keyID) {
 				continue
 			}
 			if !k.isSigning() {
@@ -786,9 +787,14 @@ func (c *Client) CheckCrossNetworkRequester(ctx context.Context, caller, action 
 		return fmt.Errorf("could not check what we agreed with %s: %w", caller, err)
 	}
 	// No agreement is an ordinary participant -- a provider, our own deployment,
-	// or a caller signature validation will reject anyway. No federation rule
-	// applies to them.
+	// or a caller signature validation will reject anyway -- and no federation
+	// rule applies to its other actions. A discover is different: it asks for our
+	// records, which only an agreement to give gives.
 	if !agreed.Agreed() {
+		if action == discoverAction {
+			log.Infof(ctx, "OAN registry refusing %s: a discover from a network we have no agreement with", caller)
+			return refused(fmt.Errorf("%s is not a network we agreed to give to", caller))
+		}
 		return nil
 	}
 

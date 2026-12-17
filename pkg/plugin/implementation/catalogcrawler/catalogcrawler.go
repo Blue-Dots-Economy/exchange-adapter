@@ -30,6 +30,7 @@ import (
 	"github.com/beckn-one/beckn-onix/pkg/plugin/implementation/catalogcrawler/internal/source"
 	"github.com/beckn-one/beckn-onix/pkg/plugin/implementation/catalogcrawler/internal/store"
 	"github.com/beckn-one/beckn-onix/pkg/plugin/implementation/catalogpublisher/pipeline"
+	"github.com/beckn-one/beckn-onix/pkg/plugin/implementation/jsonmapper"
 	"github.com/beckn/catalog-core/pkg/catalog"
 	"github.com/beckn/catalog-core/pkg/catalog/crawler"
 	"github.com/beckn/catalog-core/pkg/catalog/crawlmanager"
@@ -101,8 +102,14 @@ func (Provider) New(ctx context.Context, registry definition.RegistryLookup, met
 			}
 		}
 	}
+	// Read first: whether discoveryPushUrl is needed depends on where a sync's
+	// pages go.
+	federationCfg, err := federationConfigFrom(config)
+	if err != nil {
+		return nil, nil, err
+	}
 	discoveryURL := strings.TrimSpace(config[cfgDiscoveryURL])
-	if discoveryURL == "" {
+	if discoveryURL == "" && needsDiscoveryURL(config, federationCfg) {
 		return nil, nil, fmt.Errorf("catalogcrawler: config %q is required", cfgDiscoveryURL)
 	}
 	// discoveryPushUrl is now the provider adapter's /publish, where every
@@ -115,7 +122,7 @@ func (Provider) New(ctx context.Context, registry definition.RegistryLookup, met
 	}
 
 	log := slog.New(log.NewSlogHandler())
-	if !strings.HasSuffix(strings.TrimRight(discoveryURL, "/"), "/publish") {
+	if discoveryURL != "" && !strings.HasSuffix(strings.TrimRight(discoveryURL, "/"), "/publish") {
 		log.Warn("catalogcrawler: discoveryPushUrl does not end in /publish; catalogs are sent to the provider adapter's /publish",
 			"discoveryPushUrl", discoveryURL)
 	}
@@ -220,23 +227,38 @@ func (Provider) New(ctx context.Context, registry definition.RegistryLookup, met
 
 	// Crawling admitted networks. Rides the catalog-sync ticker and decides for
 	// itself when it is due, so there is no fourth loop.
-	federationCfg, err := federationConfigFrom(config)
-	if err != nil {
-		close()
-		return nil, nil, err
-	}
+	var crawl *networkCrawl
 	if federationCfg.enabled {
-		crawl, err := newNetworkCrawlFrom(ctx, federationCfg, registry, snk, log)
+		var pages catalogSink = snk
+		if federationCfg.toSignalsSearch() {
+			pages = nil
+		}
+		crawl, err = newNetworkCrawlFrom(ctx, federationCfg, registry, pages, log)
 		if err != nil {
 			close()
 			return nil, nil, err
+		}
+		if federationCfg.toSignalsSearch() {
+			crawl.records = sink.NewSearchPublisher(federationCfg.signalsSearchURL,
+				federationCfg.signalsSearchKey, federationCfg.timeout)
+			mapper, closeMapper, err := jsonmapper.New(ctx, &jsonmapper.Config{})
+			if err != nil {
+				close()
+				return nil, nil, fmt.Errorf("catalogcrawler: building the mapper: %w", err)
+			}
+			crawl.mapper = mapper
+			closeStore := close
+			close = func() error {
+				_ = closeMapper()
+				return closeStore()
+			}
 		}
 		if err := sched.AfterCatalogSync(crawl.tick); err != nil {
 			close()
 			return nil, nil, err
 		}
 		log.Info("catalogcrawler: network crawling enabled",
-			"networkId", federationCfg.networkID, "refresh", federationCfg.refresh)
+			"networkId", federationCfg.networkID, "refresh", federationCfg.refresh, "sink", federationCfg.sink)
 	}
 
 	c := &crawlerImpl{
@@ -245,6 +267,7 @@ func (Provider) New(ctx context.Context, registry definition.RegistryLookup, met
 		metadataLookup: metadataLookup,
 		log:            log,
 		st:             st,
+		crawl:          crawl,
 	}
 	return c, close, nil
 }
@@ -495,11 +518,29 @@ type crawlerImpl struct {
 	// needs its own reporting query -- not part of crawlmanager.Store's
 	// narrow scheduler-facing surface.
 	st *store.Store
+
+	// crawl is the sync of admitted exchanges; nil when federation is off.
+	crawl *networkCrawl
 }
 
 func (c *crawlerImpl) Start(ctx context.Context) error {
+	// Refused here rather than on every discover: a crawl that cannot sign is
+	// rejected by the far end, and that silence is harder to read.
+	if c.crawl != nil && c.crawl.caller != nil && c.crawl.caller.cfg.keysFromKeyManager && c.crawl.caller.keys == nil {
+		return fmt.Errorf("catalogcrawler: %q is %q but no key manager was given; configure plugins.keyManager",
+			cfgSigningKeyFrom, signingKeyFromKeyManager)
+	}
 	c.sched.Start(ctx)
 	return nil
+}
+
+// UseKeyManager implements definition.CrawlerKeys: the crawl signs with this
+// deployment's keyset when signingKeyFrom is keyManager.
+func (c *crawlerImpl) UseKeyManager(km definition.KeyManager) {
+	if c.crawl == nil || c.crawl.caller == nil || km == nil || !c.crawl.caller.cfg.keysFromKeyManager {
+		return
+	}
+	c.crawl.caller.useKeyManager(km)
 }
 
 func (c *crawlerImpl) Stop() error {
@@ -606,4 +647,16 @@ func int64Or(s string, def int64) int64 {
 		return def
 	}
 	return n
+}
+
+// needsDiscoveryURL reports whether anything configured sends Beckn catalogs:
+// index crawling, publish pipelines, or a network crawl publishing to Beckn.
+// A crawler that only syncs into signals-search sends none.
+func needsDiscoveryURL(config map[string]string, federation federationConfig) bool {
+	for _, key := range []string{cfgNetworks, cfgStaticIndexURLs, cfgPublishPipelines} {
+		if strings.TrimSpace(config[key]) != "" {
+			return true
+		}
+	}
+	return !federation.toSignalsSearch()
 }

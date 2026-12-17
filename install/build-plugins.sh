@@ -50,8 +50,10 @@ plugins=(
     "payloadstore"
     "schemaversionmediator"
     "catalogpublisher"
-    "catalogcrawler"
+    # Built once, as crawler: Go loads a package only once, so a second name fails startup.
+    "catalogcrawler:crawler"
     "vcvalidator:validateVC"
+    "exchangesync:exchangeSync"
 )
 
 for entry in "${plugins[@]}"; do

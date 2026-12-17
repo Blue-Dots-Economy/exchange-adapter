@@ -1,0 +1,364 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Participant",
+  "type": "object",
+  "required": [
+    "Participant"
+  ],
+  "properties": {
+    "Participant": {
+      "$ref": "#/definitions/Participant"
+    }
+  },
+  "definitions": {
+    "Participant": {
+      "description": "Someone the network deals with. `type` says which kind, and decides which of the remaining fields apply: a node speaks Beckn and is addressed by its participantId; an upstream is an ordinary API our adapter calls. Permits additional properties because the registry re-validates the MERGED document on a PUT, and that document carries the osid, osUpdatedAt and osOwner the registry injected itself -- which a strict schema rejects as extraneous. Do not set this back to false without removing the update requests from the Postman collection.",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "participantId",
+        "name",
+        "type",
+        "status",
+        "baseUrl"
+      ],
+      "properties": {
+        "participantId": {
+          "$ref": "#/definitions/ParticipantId"
+        },
+        "name": {
+          "description": "Human label.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "\\S"
+        },
+        "type": {
+          "$ref": "#/definitions/ParticipantType"
+        },
+        "status": {
+          "$ref": "#/definitions/Status"
+        },
+        "baseUrl": {
+          "description": "The base something is appended to: a Beckn action for a node, a binding's path for an upstream. https for a node, since that is its wire identity; an upstream may be plaintext, because nothing in the registry is sent to it.",
+          "type": "string",
+          "maxLength": 2000,
+          "pattern": "^https?://(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9.:-]*(/[A-Za-z0-9._~%-]+)*$"
+        },
+        "role": {
+          "description": "What this party does on the network. consumer asks. provider answers. network exposes publish and discover, answering discover from published catalogs. A list when one participant serves several layers; a single string stays valid for older rows. Search with `contains`, which matches both shapes. Required on a node. Permitted on an upstream, where nothing reads it.",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Role"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 3,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/definitions/Role"
+              }
+            }
+          ]
+        },
+        "federationRole": {
+          "description": "Our admission decision for this peer, never read from its Descriptor. source: we consume from it. requester: it consumes from us. Absent on a participant outside federation. Declares the registry's system fields, as PublicKey does.",
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "source": {
+              "$ref": "#/definitions/FederationSource"
+            },
+            "requester": {
+              "$ref": "#/definitions/FederationRequester"
+            },
+            "osid": {},
+            "osCreatedAt": {},
+            "osUpdatedAt": {},
+            "osCreatedBy": {},
+            "osUpdatedBy": {}
+          }
+        },
+        "revision": {
+          "description": "The latest Descriptor revision verified. Only increases: a lower or equal revision is a replay and is refused.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "projectionTtl": {
+          "description": "Seconds the peer lets us keep its crawled data. 0 means no retention: query live.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "keys": {
+          "description": "Plural for rotation: an overlap where old and new are both valid. The sender names which it used by osid in the Authorization header. Required on a node, since a node's signatures are verified against them. Permitted on an upstream, which does not sign anything this stack verifies.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/definitions/PublicKey"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "description": "A node speaks Beckn: it needs a role and keys, and its id is its wire identity so it must be a hostname.",
+          "if": {
+            "properties": {
+              "type": {
+                "const": "node"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "role",
+              "keys"
+            ],
+            "properties": {
+              "participantId": {
+                "maxLength": 253,
+                "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+              },
+              "baseUrl": {
+                "pattern": "^https://(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9.:-]*(/[A-Za-z0-9._~%-]+)*$"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "FederationSource": {
+      "description": "Admission to consume from this peer.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaPacks",
+        "descriptorRevision",
+        "admittedAt"
+      ],
+      "properties": {
+        "descriptorRevision": {
+          "description": "The Descriptor revision this direction was admitted against. A higher top-level revision means the peer is due for review.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "admittedAt": {
+          "description": "When this direction was admitted.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "description": "When we last changed this admission decision. Unlike osUpdatedAt, not set on every write.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "schemaPacks": {
+          "description": "The peer's schema pack URLs we consume, as declared in its Descriptor.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 2000,
+            "pattern": "^https://(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9.:-]*(/[A-Za-z0-9._~%-]+)*/?$"
+          }
+        },
+        "schemaMappings": {
+          "description": "How the peer's records are stored here: per pack, our pack and the mapping into it. A pack without an entry is stored as is.",
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/definitions/SchemaMapping"
+          }
+        },
+        "osid": {},
+        "osCreatedAt": {},
+        "osUpdatedAt": {},
+        "osCreatedBy": {},
+        "osUpdatedBy": {}
+      }
+    },
+    "SchemaMapping": {
+      "description": "One of the peer's packs, the pack of ours its records are stored as, and the mapping between them.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaPack",
+        "mapTo"
+      ],
+      "properties": {
+        "schemaPack": {
+          "description": "The peer's pack URL, one of schemaPacks.",
+          "type": "string",
+          "maxLength": 2000,
+          "pattern": "^https://(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9.:-]*(/[A-Za-z0-9._~%-]+)*/?$"
+        },
+        "mapTo": {
+          "description": "Our pack URL the records are stored as.",
+          "type": "string",
+          "maxLength": 2000,
+          "pattern": "^https://(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9.:-]*(/[A-Za-z0-9._~%-]+)*/?$"
+        },
+        "mapping": {
+          "description": "The mapping file, a JSONata mapping in the jsonmapper format. Absent: stored unchanged.",
+          "type": "string",
+          "maxLength": 2000,
+          "pattern": "^https://(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9.:-]*(/[A-Za-z0-9._~%-]+)*/?$"
+        },
+        "osid": {},
+        "osCreatedAt": {},
+        "osUpdatedAt": {},
+        "osCreatedBy": {},
+        "osUpdatedBy": {}
+      }
+    },
+    "FederationRequester": {
+      "description": "Admission for this peer to consume from us.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaPacks",
+        "descriptorRevision",
+        "admittedAt"
+      ],
+      "properties": {
+        "descriptorRevision": {
+          "description": "The Descriptor revision this direction was admitted against. A higher top-level revision means the peer is due for review.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "admittedAt": {
+          "description": "When this direction was admitted.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "description": "When we last changed this admission decision. Unlike osUpdatedAt, not set on every write.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "schemaPacks": {
+          "description": "Our schema pack URLs this peer may request.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 2000,
+            "pattern": "^https://(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9.:-]*(/[A-Za-z0-9._~%-]+)*/?$"
+          }
+        },
+        "osid": {},
+        "osCreatedAt": {},
+        "osUpdatedAt": {},
+        "osCreatedBy": {},
+        "osUpdatedBy": {}
+      }
+    },
+    "PublicKey": {
+      "description": "A public key, held as material: it is public, so there is nothing to protect. Identified by the osid the registry assigns on write -- which is what a sender names in the Authorization header, and so the only id a verifier can look up. alg carries the purpose: ed25519 signs, x25519 encrypts. Declares the system fields the registry stamps on each key, since a PUT re-validates them; additionalProperties stays false so typos are still refused.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "alg",
+        "key",
+        "validFrom",
+        "status"
+      ],
+      "properties": {
+        "alg": {
+          "description": "The purpose, and the only thing that carries it now: ed25519 signs, x25519 encrypts. Both curves are 32-byte keys.",
+          "type": "string",
+          "enum": [
+            "ed25519",
+            "x25519"
+          ]
+        },
+        "key": {
+          "description": "base64 of the 32 raw bytes: 44 chars, one trailing '='. Bare -- no encoding label in front of it. A truncated or wrong-curve key fails at write time.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9+/]{43}=$"
+        },
+        "validFrom": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "validUntil": {
+          "description": "Absent means open-ended. Overlap with the next key's validFrom is the rotation window.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "status": {
+          "description": "revoked withdraws the key early. Effective only once the reader refreshes.",
+          "type": "string",
+          "enum": [
+            "active",
+            "revoked"
+          ]
+        },
+        "osid": {},
+        "osCreatedAt": {},
+        "osUpdatedAt": {},
+        "osCreatedBy": {},
+        "osUpdatedBy": {}
+      }
+    },
+    "ParticipantId": {
+      "description": "Stable id, and the only id. For a node this is its network identity -- what field 1 of the Authorization header names, and what a signature is verified against; for an upstream it is the Beckn offer.provider.id.",
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^[a-z0-9][a-z0-9._:-]{2,252}$"
+    },
+    "Status": {
+      "type": "string",
+      "enum": [
+        "active",
+        "inactive"
+      ]
+    },
+    "ParticipantType": {
+      "description": "node speaks Beckn. upstream is an API we call over ordinary HTTP and does not.",
+      "type": "string",
+      "enum": [
+        "node",
+        "upstream"
+      ]
+    },
+    "Role": {
+      "type": "string",
+      "enum": [
+        "consumer",
+        "provider",
+        "network"
+      ]
+    }
+  },
+  "_osConfig": {
+    "uniqueIndexFields": [
+      "participantId"
+    ],
+    "indexFields": [
+      "status",
+      "type",
+      "baseUrl"
+    ],
+    "privateFields": [],
+    "roles": [
+      "registryOperator"
+    ],
+    "systemFields": [
+      "osCreatedAt",
+      "osUpdatedAt",
+      "osCreatedBy",
+      "osUpdatedBy"
+    ]
+  }
+}

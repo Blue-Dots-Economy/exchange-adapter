@@ -299,6 +299,10 @@ trivy-gate:
 security: $(GOVULNCHECK)
 	$(GOVULNCHECK) ./...
 
+## check-names: fail on Beckn, OAN or ONIX names where users or operators see them
+check-names:
+	./tools/check-generic-names.sh
+
 ## lint: vet, format check and static analysis
 lint: $(GOLANGCI_LINT)
 	$(GOLANGCI_LINT) run ./...
@@ -495,7 +499,7 @@ $(TRIVY):
 	curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/$(TRIVY_VERSION)/contrib/install.sh | \
 		sh -s -- -b $(abspath $(BIN_DIR)) $(TRIVY_VERSION)
 
-.PHONY: help build test cover test-ci merge-coverage cover-diff lint fmt \
+.PHONY: help build test cover test-ci merge-coverage cover-diff check-names lint fmt \
 	lint-actions lint-staged hooks security \
 	trivy-deps trivy-image trivy-report trivy-gate \
 	docker image-build image-publish require-image-repo clean

@@ -1,0 +1,43 @@
+# Exchange B's job_posting_2.0 stored as exchange A's job_posting_1.0 (R1.9
+# schema-transformation test; schemas in signals-dpg/local-setup/schemas/).
+# Input: {"record": <B's shared record>}: item_state holds B's public fields and
+# the masks B shares (R1.6). Output: item_state in A's field names, and
+# item_locations as received.
+#
+# Renamed fields, the employment-type values, the salary object and the sector
+# are converted; every other field has the same name on both sides and passes
+# through.
+required:
+  - check: "$exists(record.item_state)"
+    message: "a job posting needs item_state"
+  - check: "$exists(record.item_state.jobRole)"
+    message: "a job posting needs jobRole"
+response: |
+  (
+    $s := record.item_state;
+    $renamed := ["employerName", "workLocation", "contactPersonName", "contactPhone", "contactEmail",
+                 "jobRole", "numberOfOpenings", "employmentType", "externalJobId", "salary", "sector"];
+    $types := {"FULL_TIME": "Full-time", "PART_TIME": "Part-time", "CONTRACT": "Contract",
+               "INTERNSHIP": "Internship", "FREELANCE": "Freelance", "APPRENTICESHIP": "Apprenticeship",
+               "FLEXIBLE": "Flexible", "NOT_AVAILABLE": "Not Available"};
+    {
+      "item_state": $merge([
+        $sift($s, function($v, $k) { $not($k in $renamed) }),
+        {
+          "jobProviderName": $s.employerName,
+          "jobProviderLocation": $s.workLocation,
+          "hiringManagerName": $s.contactPersonName,
+          "hiringManagerPhoneNumber": $s.contactPhone,
+          "hiringManagerEmail": $s.contactEmail,
+          "role": $s.jobRole,
+          "positions": $s.numberOfOpenings,
+          "natureOfJob": $lookup($types, $s.employmentType),
+          "ncsJobId": $s.externalJobId,
+          "salaryMin": $s.salary.min,
+          "salaryMax": $s.salary.max,
+          "isGovernmentJob": $exists($s.sector) ? $s.sector = "GOVERNMENT" : undefined
+        }
+      ]),
+      "item_locations": record.item_locations
+    }
+  )

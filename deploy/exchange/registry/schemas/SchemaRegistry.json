@@ -1,0 +1,35 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "SchemaRegistry",
+  "type": "object",
+  "required": ["SchemaRegistry"],
+  "properties": { "SchemaRegistry": { "$ref": "#/definitions/SchemaRegistry" } },
+
+  "definitions": {
+
+    "SchemaRegistry": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["capabilityCode", "name", "version", "schemaUrl", "status"],
+      "properties": {
+        "capabilityCode": { "$ref": "#/definitions/CapabilityCode" },
+        "name":           { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "\\S" },
+        "version":        { "type": "string", "pattern": "^v[0-9]+\\.[0-9]+$" },
+        "schemaUrl":      { "type": "string", "maxLength": 2000,
+                            "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]+)?/[^\\s?#]*attributes\\.yaml$" },
+        "status":         { "$ref": "#/definitions/Status" }
+      }
+    },
+
+    "CapabilityCode": { "type": "string",
+                        "pattern": "^[a-z][a-z0-9-]*:[A-Za-z][A-Za-z0-9_.]*$" },
+    "Status": { "type": "string", "enum": ["active", "inactive"] }
+  },
+
+  "_osConfig": {
+    "uniqueIndexFields": ["capabilityCode"],
+    "indexFields":       ["status"],
+    "roles":             ["registryOperator"],
+    "systemFields":      ["osCreatedAt", "osUpdatedAt", "osCreatedBy", "osUpdatedBy"]
+  }
+}

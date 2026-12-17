@@ -67,32 +67,48 @@ func TestACallerWeOnlyAgreedToReadFromIsRefused(t *testing.T) {
 	}
 }
 
-func TestARecordWithNoAgreementIsLeftAlone(t *testing.T) {
-	t.Parallel()
-
-	// An ordinary participant: a provider, or our own deployment. It carries no
-	// federationRole, so no federation rule applies to it.
+// answeringWith is a registry answering every search with the given records.
+func answeringWith(t *testing.T, records ...participant) *Client {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, recordJSON(t, activeRecord()))
+		fmt.Fprint(w, recordJSON(t, records...))
 	}))
 	t.Cleanup(srv.Close)
+	return newTestClient(t, srv.URL, nil)
+}
 
-	if err := discoverFor(t, newTestClient(t, srv.URL, nil), testAgreedContext); err != nil {
-		t.Fatalf("a participant we never admitted must be left alone: %v", err)
+func TestADiscoverFromARecordWithNoAgreementIsRefused(t *testing.T) {
+	t.Parallel()
+
+	// An ordinary participant carries no federationRole: it may not read our
+	// records, whatever it names.
+	err := discoverFor(t, answeringWith(t, activeRecord()), testAgreedContext)
+	var coded *model.CodedErr
+	if !errors.As(err, &coded) || coded.HTTPStatus() != http.StatusBadRequest {
+		t.Fatalf("a discover with no agreement must be refused as a 400, got %v", err)
 	}
 }
 
-func TestACallerWeNeverAdmittedIsLeftAlone(t *testing.T) {
+func TestADiscoverFromACallerWeNeverAdmittedIsRefused(t *testing.T) {
 	t.Parallel()
 
 	// The registry answered, and the answer is that we hold no record for them.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, recordJSON(t))
-	}))
-	t.Cleanup(srv.Close)
+	if err := discoverFor(t, answeringWith(t), testAgreedContext); err == nil {
+		t.Fatal("a discover from a caller we hold no record for must be refused")
+	}
+}
 
-	if err := discoverFor(t, newTestClient(t, srv.URL, nil), testAgreedContext); err != nil {
-		t.Fatalf("an unknown caller is judged by signature validation, not here: %v", err)
+func TestOtherActionsWithNoAgreementAreLeftAlone(t *testing.T) {
+	t.Parallel()
+
+	// A provider or our own deployment: no federation rule applies to them.
+	for name, client := range map[string]*Client{
+		"no agreement": answeringWith(t, activeRecord()),
+		"no record":    answeringWith(t),
+	} {
+		if err := client.CheckCrossNetworkRequester(context.Background(), testParticipantID, "select", nil); err != nil {
+			t.Errorf("%s: a select must be left alone: %v", name, err)
+		}
 	}
 }
 

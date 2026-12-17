@@ -306,3 +306,35 @@ func TestTheRecordShapeTheRegistryReturnsIsRead(t *testing.T) {
 		t.Errorf("ProjectionTTL = %v, want an hour", got.ProjectionTTL)
 	}
 }
+
+func TestAdmittedNetworksReadTheSourceMappings(t *testing.T) {
+	t.Parallel()
+
+	wire := `[{
+	  "participantId": "exchange-b.local", "type": "node", "status": "active",
+	  "baseUrl": "https://exchange-b.local/discover", "role": ["network"], "projectionTtl": 3600,
+	  "keys": [{"osid": "1-dd305f4d", "alg": "ed25519",
+	            "key": "base64:XQaAtQx9ngpPzyjsHomjMqurr8TNighVe2MICMdhs8s=",
+	            "status": "active", "validFrom": "2026-01-01T00:00:00Z"}],
+	  "federationRole": {"source": {
+	    "schemaPacks": ["https://exchange-b.local/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml"],
+	    "schemaMappings": [{
+	      "schemaPack": "https://exchange-b.local/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml",
+	      "mapTo": "https://exchange-a.local/schemas/blue_dot/provider/job_posting_2.0/attributes.yaml",
+	      "mapping": "https://exchange-a.local/mappings/exchange-b.local/job_posting_1.0.yaml"}]}}
+	}]`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, wire)
+	}))
+	defer srv.Close()
+
+	networks, err := newTestClient(t, srv.URL, nil).AdmittedNetworks(context.Background())
+	if err != nil || len(networks) != 1 {
+		t.Fatalf("AdmittedNetworks() = %v, %v", networks, err)
+	}
+	m, ok := networks[0].MappingFor("https://exchange-b.local/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml")
+	if !ok || m.MapTo != "https://exchange-a.local/schemas/blue_dot/provider/job_posting_2.0/attributes.yaml" ||
+		m.Mapping != "https://exchange-a.local/mappings/exchange-b.local/job_posting_1.0.yaml" {
+		t.Errorf("MappingFor() = %+v, %v; want the stored entry", m, ok)
+	}
+}

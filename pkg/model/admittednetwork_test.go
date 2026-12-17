@@ -137,3 +137,50 @@ func TestAPackAlreadyNamingItsContextIsLeftAlone(t *testing.T) {
 		})
 	}
 }
+
+func TestNarrowingToOnePackLeavesTheNetworkAsItWas(t *testing.T) {
+	t.Parallel()
+
+	jobs := "https://b/schemas/job_posting_1.0/attributes.yaml"
+	profiles := "https://b/schemas/profile_1.0/attributes.yaml"
+	network := AdmittedNetwork{ID: "b", Agreement: Agreement{
+		Source:    &FederationDirection{SchemaPacks: []string{jobs, profiles}},
+		Requester: &FederationDirection{SchemaPacks: []string{jobs}},
+	}}
+
+	one := network.ForSourcePack(profiles)
+
+	if got := one.SourcePacks(); !slices.Equal(got, []string{profiles}) {
+		t.Errorf("narrowed SourcePacks() = %v, want [%s]", got, profiles)
+	}
+	if got := one.RequesterPacks(); !slices.Equal(got, []string{jobs}) {
+		t.Errorf("narrowed RequesterPacks() = %v, want [%s]", got, jobs)
+	}
+	if got := network.SourcePacks(); !slices.Equal(got, []string{jobs, profiles}) {
+		t.Errorf("original SourcePacks() = %v, want both packs", got)
+	}
+}
+
+func TestNarrowingToOnePackKeepsOnlyItsMapping(t *testing.T) {
+	t.Parallel()
+
+	jobs, profiles := "https://b/jobs/attributes.yaml", "https://b/profiles/attributes.yaml"
+	network := AdmittedNetwork{Agreement: Agreement{Source: &FederationDirection{
+		SchemaPacks: []string{jobs, profiles},
+		SchemaMappings: []SchemaMapping{
+			{SchemaPack: jobs, MapTo: "https://a/jobs/attributes.yaml"},
+			{SchemaPack: profiles, MapTo: "https://a/profiles/attributes.yaml", Mapping: "https://a/m.yaml"},
+		},
+	}}}
+
+	one := network.ForSourcePack(profiles)
+	if m, ok := one.MappingFor(profiles); !ok || m.Mapping != "https://a/m.yaml" {
+		t.Errorf("MappingFor(profiles) = %+v, %v; want its entry", m, ok)
+	}
+	if _, ok := one.MappingFor(jobs); ok {
+		t.Error("the narrowed network still holds the other pack's mapping")
+	}
+	if _, ok := (AdmittedNetwork{}).MappingFor(jobs); ok {
+		t.Error("a network we take nothing from has a mapping")
+	}
+}

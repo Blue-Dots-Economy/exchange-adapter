@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -42,7 +43,7 @@ func decodeBody(t *testing.T, body []byte) map[string]any {
 func TestDiscoverBodyNamesBothEnds(t *testing.T) {
 	t.Parallel()
 
-	body, err := discoverBody(targetNetwork(), ourNetwork, "", 0, 20)
+	body, err := discoverBody(targetNetwork(), ourNetwork, "", 0, 20, false)
 	if err != nil {
 		t.Fatalf("discoverBody() returned an unexpected error: %v", err)
 	}
@@ -70,8 +71,8 @@ func TestDiscoverBodyNamesBothEnds(t *testing.T) {
 func TestDiscoverBodyIdentifiesEachCall(t *testing.T) {
 	t.Parallel()
 
-	first, _ := discoverBody(targetNetwork(), ourNetwork, "", 0, 20)
-	second, _ := discoverBody(targetNetwork(), ourNetwork, "", 0, 20)
+	first, _ := discoverBody(targetNetwork(), ourNetwork, "", 0, 20, false)
+	second, _ := discoverBody(targetNetwork(), ourNetwork, "", 0, 20, false)
 
 	one, _ := decodeBody(t, first)["context"].(map[string]any)
 	two, _ := decodeBody(t, second)["context"].(map[string]any)
@@ -92,7 +93,7 @@ func TestDiscoverBodyIdentifiesEachCall(t *testing.T) {
 func TestDiscoverBodyAsksAgainstTheContextDocument(t *testing.T) {
 	t.Parallel()
 
-	body, _ := discoverBody(targetNetwork(), ourNetwork, "", 0, 20)
+	body, _ := discoverBody(targetNetwork(), ourNetwork, "", 0, 20, false)
 	beckn, _ := decodeBody(t, body)["context"].(map[string]any)
 
 	got, _ := beckn["schemaContext"].([]any)
@@ -108,7 +109,7 @@ func TestDiscoverBodyOmitsSchemaContextWhenWeTakeEverything(t *testing.T) {
 	network := targetNetwork()
 	network.Source = nil
 
-	body, _ := discoverBody(network, ourNetwork, "", 0, 20)
+	body, _ := discoverBody(network, ourNetwork, "", 0, 20, false)
 	if _, present := decodeBody(t, body)["context"].(map[string]any)["schemaContext"]; present {
 		t.Error("an empty schemaContext narrows to nothing; it should be absent")
 	}
@@ -118,7 +119,7 @@ func TestDiscoverBodyCarriesTheConfiguredIntent(t *testing.T) {
 	t.Parallel()
 
 	intent := `{"filters":{"type":"jsonpath","expression":"$.catalogs[*] ? (@.isActive == true)"}}`
-	body, err := discoverBody(targetNetwork(), ourNetwork, intent, 0, 20)
+	body, err := discoverBody(targetNetwork(), ourNetwork, intent, 0, 20, false)
 	if err != nil {
 		t.Fatalf("discoverBody() returned an unexpected error: %v", err)
 	}
@@ -133,7 +134,7 @@ func TestDiscoverBodyCarriesTheConfiguredIntent(t *testing.T) {
 func TestDiscoverBodyRefusesAnUnreadableIntent(t *testing.T) {
 	t.Parallel()
 
-	if _, err := discoverBody(targetNetwork(), ourNetwork, "not json", 0, 20); err == nil {
+	if _, err := discoverBody(targetNetwork(), ourNetwork, "not json", 0, 20, false); err == nil {
 		t.Error("expected an unreadable intent to be refused at build time, got none")
 	}
 }
@@ -352,6 +353,7 @@ type pagedNetwork struct {
 	fail       int  // the 1-based page to refuse; 0 refuses none
 	noPage     bool // answer without a pagination block, as 0.1.0 does
 	stuck      bool // always report offset 0, as a network ignoring the page would
+	index      bool // answer as the discover index does: items and meta
 }
 
 func (n *pagedNetwork) handler() http.HandlerFunc {
@@ -380,33 +382,45 @@ func (n *pagedNetwork) handler() http.HandlerFunc {
 				ids = append(ids, fmt.Sprintf(`{"id":"catalog-%d"}`, c))
 			}
 		}
+		list, pageKey := "catalogs", "pagination"
+		if n.index {
+			list, pageKey = "items", "meta"
+		}
 		if n.noPage {
-			fmt.Fprintf(w, `{"context":{"action":"on_discover"},"message":{"catalogs":[%s]}}`,
-				strings.Join(ids, ","))
+			fmt.Fprintf(w, `{"context":{"action":"on_discover"},"message":{"%s":[%s]}}`,
+				list, strings.Join(ids, ","))
 			return
 		}
 		echoed := offset
 		if n.stuck {
 			echoed = 0
 		}
-		fmt.Fprintf(w, `{"context":{"action":"on_discover"},"message":{"catalogs":[%s],`+
-			`"pagination":{"limit":%d,"offset":%d,"total":%d}}}`,
-			strings.Join(ids, ","), limit, echoed, n.total)
+		fmt.Fprintf(w, `{"context":{"action":"on_discover"},"message":{"%s":[%s],`+
+			`"%s":{"limit":%d,"offset":%d,"total":%d}}}`,
+			list, strings.Join(ids, ","), pageKey, limit, echoed, n.total)
 	}
 }
 
-// pageAsked reads the page out of the signed body, where discovery reads it.
+// pageAsked reads the page out of the signed body: message.limit and offset in
+// a Beckn discover, message.pagination in a discover index request.
 func pageAsked(r *http.Request) (limit, offset int) {
 	var body struct {
 		Message struct {
-			Limit  int `json:"limit"`
-			Offset int `json:"offset"`
+			Limit      *int `json:"limit"`
+			Offset     *int `json:"offset"`
+			Pagination struct {
+				Limit  int `json:"limit"`
+				Offset int `json:"offset"`
+			} `json:"pagination"`
 		} `json:"message"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		return 20, 0
 	}
-	return body.Message.Limit, body.Message.Offset
+	if body.Message.Limit != nil && body.Message.Offset != nil {
+		return *body.Message.Limit, *body.Message.Offset
+	}
+	return body.Message.Pagination.Limit, body.Message.Pagination.Offset
 }
 
 func pagedCaller(t *testing.T, n *pagedNetwork, pageSize int) (*networkCaller, string) {
@@ -420,6 +434,8 @@ func pagedCaller(t *testing.T, n *pagedNetwork, pageSize int) (*networkCaller, s
 		keyID:      "key-1",
 		timeout:    2 * time.Second,
 		pageSize:   pageSize,
+		// The caller asks in the shape the network answers in.
+		discoverIndex: n.index,
 	}, quietLog())
 	if err != nil {
 		t.Fatalf("newNetworkCaller() returned an unexpected error: %v", err)
@@ -592,7 +608,7 @@ func TestOnlyTheSubsetWeTakeIsAskedFor(t *testing.T) {
 		"https://openagrinet.github.io/network-specs/schema/WeatherObservation/v0.1/attributes.yaml",
 	}}
 
-	body, err := discoverBody(network, ourNetwork, "", 0, 20)
+	body, err := discoverBody(network, ourNetwork, "", 0, 20, false)
 	if err != nil {
 		t.Fatalf("discoverBody: %v", err)
 	}
@@ -615,7 +631,7 @@ func TestTakingNoSubsetAsksForEverything(t *testing.T) {
 	network := targetNetwork()
 	network.Source = nil
 
-	body, err := discoverBody(network, ourNetwork, "", 0, 20)
+	body, err := discoverBody(network, ourNetwork, "", 0, 20, false)
 	if err != nil {
 		t.Fatalf("discoverBody: %v", err)
 	}
@@ -625,26 +641,33 @@ func TestTakingNoSubsetAsksForEverything(t *testing.T) {
 }
 
 func TestThePageIsAskedForInTheSignedBody(t *testing.T) {
-	body, err := discoverBody(targetNetwork(), ourNetwork, "", 40, 80)
+	body, err := discoverBody(targetNetwork(), ourNetwork, "", 40, 80, true)
 	if err != nil {
 		t.Fatalf("discoverBody: %v", err)
 	}
 	message := decodeBody(t, body)["message"].(map[string]any)
-	if message["limit"] != float64(80) {
-		t.Errorf("limit = %v, want 80", message["limit"])
+	page, _ := message["pagination"].(map[string]any)
+	if page["limit"] != float64(80) {
+		t.Errorf("pagination.limit = %v, want 80", page["limit"])
 	}
-	if message["offset"] != float64(40) {
-		t.Errorf("offset = %v, want 40", message["offset"])
+	if page["offset"] != float64(40) {
+		t.Errorf("pagination.offset = %v, want 40", page["offset"])
+	}
+	if _, sent := message["scope"]; sent {
+		t.Errorf("scope = %v, want none: the receiver's Adapter key makes it a sync", message["scope"])
+	}
+	if _, old := message["limit"]; old {
+		t.Error("limit is also sent at message level; signals-search reads only pagination")
 	}
 }
 
 func TestTheFirstPageSaysOffsetZeroRatherThanOmittingIt(t *testing.T) {
-	body, err := discoverBody(targetNetwork(), ourNetwork, "", 0, 80)
+	body, err := discoverBody(targetNetwork(), ourNetwork, "", 0, 80, true)
 	if err != nil {
 		t.Fatalf("discoverBody: %v", err)
 	}
-	message := decodeBody(t, body)["message"].(map[string]any)
-	if _, named := message["offset"]; !named {
+	page, _ := decodeBody(t, body)["message"].(map[string]any)["pagination"].(map[string]any)
+	if _, named := page["offset"]; !named {
 		t.Error("offset was omitted, and absent falls back to the query string we no longer send")
 	}
 }
@@ -699,11 +722,58 @@ func TestANetworkStuckOnOnePageIsNotWalkedForever(t *testing.T) {
 	t.Parallel()
 
 	n := &pagedNetwork{total: 100, stuck: true}
-	if _, err := fetchAll(t, n, 10); err != nil {
-		t.Fatalf("discover() returned an unexpected error: %v", err)
+	if _, err := fetchAll(t, n, 10); !errors.Is(err, errWalkStalled) {
+		t.Fatalf("discover() = %v, want errWalkStalled -- a stalled walk is not a finished one", err)
 	}
 	// Two: the second page is what shows the offset did not move.
 	if len(n.asked) != 2 {
 		t.Errorf("asked %d times, want 2 -- a network that never advances must not be walked forever", len(n.asked))
+	}
+}
+
+func TestASyncRefusesAnAnswerWithoutMeta(t *testing.T) {
+	t.Parallel()
+
+	caller, url := testCaller(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"message":{"ack":{"status":"ACK"}}}`))
+	})
+	caller.cfg.discoverIndex = true
+	network := targetNetwork()
+	network.DiscoveryURL = url
+	if _, err := collectDiscover(caller, network); err == nil {
+		t.Fatal("an ACK was read as an empty last page, which would let the sync delete every copy")
+	}
+}
+
+func TestTheDiscoverIndexIsWalkedAcrossPages(t *testing.T) {
+	t.Parallel()
+
+	n := &pagedNetwork{total: 25, index: true}
+	got, err := fetchAll(t, n, 10)
+	if err != nil {
+		t.Fatalf("discover() returned an unexpected error: %v", err)
+	}
+	if got != 25 {
+		t.Errorf("collected %d records, want 25", got)
+	}
+	want := []string{"limit=10&offset=0", "limit=10&offset=10", "limit=10&offset=20"}
+	if !slices.Equal(n.asked, want) {
+		t.Errorf("pages asked = %v, want %v", n.asked, want)
+	}
+}
+
+func TestABecknDiscoverDoesNotAskInTheIndexShape(t *testing.T) {
+	t.Parallel()
+
+	body, err := discoverBody(targetNetwork(), ourNetwork, "", 40, 80, false)
+	if err != nil {
+		t.Fatalf("discoverBody: %v", err)
+	}
+	message := decodeBody(t, body)["message"].(map[string]any)
+	if message["limit"] != float64(80) || message["offset"] != float64(40) {
+		t.Errorf("limit, offset = %v, %v, want 80, 40", message["limit"], message["offset"])
+	}
+	if _, sent := message["pagination"]; sent {
+		t.Error("pagination sent in a Beckn discover")
 	}
 }

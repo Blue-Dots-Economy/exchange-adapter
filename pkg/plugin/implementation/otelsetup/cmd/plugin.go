@@ -32,6 +32,7 @@ func (m metricsProvider) New(ctx context.Context, config map[string]string) (*te
 		Domain:         config["domain"],
 		OtlpEndpoint:   config["otlpEndpoint"],
 	}
+	telemetryConfig.MetricNamePrefix = config["metricNamePrefix"]
 
 	var err error
 	if v := ctx.Value(model.ContextKeyParentID); v != nil {
