@@ -6,7 +6,8 @@
 #
 # Renamed fields, the employment-type values, the salary object and the sector
 # are converted; every other field has the same name on both sides and passes
-# through.
+# through. The same as job_posting_2.0.yaml, with APPRENTICESHIP added to
+# $types.
 required:
   - check: "$exists(record.item_state)"
     message: "a job posting needs item_state"
@@ -19,7 +20,7 @@ response: |
                  "jobRole", "numberOfOpenings", "employmentType", "externalJobId", "salary", "sector"];
     $types := {"FULL_TIME": "Full-time", "PART_TIME": "Part-time", "CONTRACT": "Contract",
                "INTERNSHIP": "Internship", "FREELANCE": "Freelance", "APPRENTICESHIP": "Apprenticeship",
-               "FLEXIBLE": "Flexible", "NOT_AVAILABLE": "Not Available", "SHIFT_BASED": "Flexible"};
+               "FLEXIBLE": "Flexible", "NOT_AVAILABLE": "Not Available"};
     {
       "item_state": $merge([
         $sift($s, function($v, $k) { $not($k in $renamed) }),
