@@ -6,7 +6,8 @@
 #
 # Renamed fields, the employment-type values, the salary object and the sector
 # are converted; every other field has the same name on both sides and passes
-# through.
+# through. APPRENTICESHIP is left out on purpose, to show a rejected posting;
+# job_posting_2.0_v2.yaml adds it.
 required:
   - check: "$exists(record.item_state)"
     message: "a job posting needs item_state"
@@ -18,7 +19,7 @@ response: |
     $renamed := ["employerName", "workLocation", "contactPersonName", "contactPhone", "contactEmail",
                  "jobRole", "numberOfOpenings", "employmentType", "externalJobId", "salary", "sector"];
     $types := {"FULL_TIME": "Full-time", "PART_TIME": "Part-time", "CONTRACT": "Contract",
-               "INTERNSHIP": "Internship", "FREELANCE": "Freelance", "APPRENTICESHIP": "Apprenticeship",
+               "INTERNSHIP": "Internship", "FREELANCE": "Freelance",
                "FLEXIBLE": "Flexible", "NOT_AVAILABLE": "Not Available"};
     {
       "item_state": $merge([
