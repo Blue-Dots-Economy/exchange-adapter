@@ -59,7 +59,7 @@ curl -s -X POST localhost:8092/exchange/v1/caller/discover \
   -H 'Content-Type: application/json' -d @deploy/exchange/test/discover-a-to-b.json
 ```
 
-Run all checks (signatures, agreement, suspend, re-admit, remove, purge):
+Run all checks (handshake through the APIs, signatures, suspend, resume, remove, sync, purge):
 
 ```sh
 ./deploy/exchange/test/run.sh        # a few minutes; QUICK=1 runs the signature checks only
@@ -70,10 +70,17 @@ Run all checks (signatures, agreement, suspend, re-admit, remove, purge):
 Documents each exchange publishes, with samples, and what `admit` stores:
 [HANDSHAKE-DOCUMENTS.md](HANDSHAKE-DOCUMENTS.md).
 
-`handshake.py` connects, suspends and removes other exchanges. It is
-OpenAgriNet's federation tool, copied with its user-facing names made
-configurable, plus Blue Dots commands (`deploy/exchange/federation/`; origin and
-changes in `SOURCE`). Run it as the exchange it acts for:
+Connecting to another exchange, approving its requests, and suspending,
+resuming or removing an agreement go through the Exchange console or the
+Operator APIs: [OPERATOR-CONSOLE.md](OPERATOR-CONSOLE.md). The other exchange's
+Operator approves a request before any data flows, and every change is recorded
+as a `HandshakeEvent` in the registry.
+
+`handshake.py` keeps what an exchange does for itself: its own registry entry
+and its published documents. It is OpenAgriNet's federation tool, copied with
+its user-facing names made configurable, plus Blue Dots commands
+(`deploy/exchange/federation/`; origin and changes in `SOURCE`). Run it as the
+exchange it acts for:
 
 ```sh
 docker compose -f docker-compose.exchange.yml run --rm exchange-handshake <command>      # A
@@ -86,24 +93,21 @@ docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
 | `register` | Creates our own registry entry from the Vault keyset, and one schema pack per item schema signals serves. Create only; re-run after signals adds an item schema. |
 | `publish` | Signs and writes our documents: `/.well-known/exchange`, `jwks.json`, `schema-packs.json`, and each item schema under `/schemas/`. Re-run after any change to our entry or to signals' item schemas. |
 | `verify --network-id <id>` | Fetches a peer's documents and checks their signature. Changes nothing. |
-| `admit --network-id <id> --direction source\|requester --schema-packs <urls\|all>` | Files the peer from its documents and records one direction: `source` = we read from them, `requester` = they may read from us. Run on both sides. Admitting a suspended peer makes it active again. With `source`, `--map <peer pack> <our pack> [<mapping url>]` records how the peer's records are stored here; repeatable. |
-| `refresh --network-id <id>` | Re-reads an admitted peer's documents (new key, new revision) |
-| `suspend --network-id <id> --direction source\|requester` | Withdraws one direction; with none left the peer is `inactive` and its calls are rejected. Withdrawing `source` purges its records in signals-search. |
-| `remove --network-id <id>` | Deletes the peer's entry and purges its records in signals-search |
-| `list` | Peers in our registry, with status and directions |
+| `purge --network-id <id>` | Deletes the records copied from a peer again, after a suspend or remove whose purge failed |
+| `admit`, `suspend`, `remove`, `list`, `refresh` | Release 1 commands, kept for recovery. Use the console instead; do not mix both on one peer. `suspend` here withdraws one direction and leaves the peer `inactive`, which the console cannot resume |
 
 Connect A and B:
 
-| Step | Command (in A's or B's stack) |
+| Step | Where |
 |---|---|
 | 1 | `register` on A and on B |
 | 2 | `publish` on A and on B |
-| 3 | On A: `admit --network-id exchange-b.local --direction source --schema-packs all`, then `--direction requester` |
-| 4 | On B: the same for `exchange-a.local` |
+| 3 | A's console: **Connect** to `exchange-b.local`, pick B's packs and mappings, **Send request** |
+| 4 | B's console: **Requests**, **Approve** |
+| 5 | For B to copy from A: the same with the roles swapped |
 
-Every command appends a JSON line (time, command, exchange id, direction,
-status before and after, result) to `/var/log/exchange/handshake.log`
-in the stack's `exchange-handshake-log` volume.
+`deploy/exchange/test/run.sh` runs these steps through the APIs. It needs an
+Operator token per exchange (see its header).
 
 ### Schemas and mappings
 
