@@ -6,6 +6,8 @@ import (
 	"net/http"
 
 	"github.com/beckn-one/beckn-onix/core/module/handler"
+	"github.com/beckn-one/beckn-onix/pkg/exchange/console"
+	"github.com/beckn-one/beckn-onix/pkg/exchange/handshake"
 	"github.com/beckn-one/beckn-onix/pkg/log"
 	"github.com/beckn-one/beckn-onix/pkg/model"
 	"github.com/beckn-one/beckn-onix/pkg/plugin/implementation/catalogpublisher"
@@ -26,6 +28,9 @@ type Provider func(ctx context.Context, mgr handler.PluginManager, cfg *handler.
 var handlerProviders = map[handler.Type]Provider{
 	handler.HandlerTypeStd:            handler.NewStdHandler,
 	handler.HandlerTypeCatalogPublish: catalogpublisher.NewHandler,
+	handshake.HandlerTypeOperator:     handshake.NewOperatorHandler,
+	handshake.HandlerTypeHandshake:    handshake.NewHandshakeHandler,
+	console.HandlerType:               console.NewHandler,
 }
 
 // RegisterProvider adds or overrides the Provider used for a handler Type.

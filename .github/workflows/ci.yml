@@ -85,6 +85,19 @@ jobs:
       - run: make check-names
       - run: make test-ci
 
+      # The Exchange console (console/), embedded in the Adapter image. Steps
+      # in this job, not a job of their own, so the check list stays as above.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Console typecheck and tests
+        working-directory: console
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+
       # Diff-scoped, never whole-repo: the repo's existing coverage is well
       # under the threshold, so a whole-repo gate would fail every PR
       # regardless of what it changed. What a review can act on is the number

@@ -52,6 +52,22 @@ server {
         include /etc/nginx/federation/headers.inc;
     }
 
+    # Handshake messages from other exchanges (R2.10): a signed request, and
+    # the signed answer to one this exchange sent. The Operator APIs are not
+    # here; they stay internal.
+    location = /exchange/v1/handshake/request {
+        limit_except POST { deny all; }
+        client_max_body_size 1m;
+        proxy_pass http://${ADAPTER_UPSTREAM}/exchange/v1/handshake/request;
+        include /etc/nginx/federation/headers.inc;
+    }
+    location = /exchange/v1/handshake/accepted {
+        limit_except POST { deny all; }
+        client_max_body_size 1m;
+        proxy_pass http://${ADAPTER_UPSTREAM}/exchange/v1/handshake/accepted;
+        include /etc/nginx/federation/headers.inc;
+    }
+
     # Anything else is not part of the contract.
     location / { return 404; }
 }

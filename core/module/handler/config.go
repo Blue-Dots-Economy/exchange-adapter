@@ -193,4 +193,7 @@ type Config struct {
 	// Authorization header, so any caller can query any subscriber's crawl
 	// status. Must stay false/unset for any network-facing deployment.
 	AuthDisabled bool `yaml:"authDisabled,omitempty"`
+	// Settings are plain key/value settings for handler types that need more
+	// than the fields above (operatorApi, handshake).
+	Settings map[string]string `yaml:"settings,omitempty"`
 }

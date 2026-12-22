@@ -120,3 +120,47 @@ modules:
     path: /crawl/
     handler:
       type: catalogCrawl
+  # Operator APIs (R2.10): connect, approve, suspend, resume, remove. Internal
+  # only, not on the front door; a Keycloak token with role exchange_operator
+  # is required. issuer is the realm as the browser reaches it, jwksUrl as
+  # this container does.
+  - name: operatorApi
+    path: /exchange/v1/operator/
+    handler:
+      type: operatorApi
+      subscriberId: exchange-a.local
+      registryUrl: http://exchange-registry:8081
+      plugins: &handshakePlugins
+        registry: *registry
+        keyManager: *keyManager
+        cache: *cache
+      settings:
+        issuer: http://localhost:8080/realms/bluedots
+        jwksUrl: http://keycloak:8080/realms/bluedots/protocol/openid-connect/certs
+        clientId: exchange-console
+        signalsApiUrl: http://signals-api:2742
+        signalsSearchUrl: http://signals-search-api:3100
+        signalsSearchApiKeyEnv: SIGNALS_SEARCH_API_KEY
+  # Handshake messages from other exchanges, through the front door. Each is
+  # checked against the signature of the exchange that sent it.
+  - name: handshake
+    path: /exchange/v1/handshake/
+    handler:
+      type: handshake
+      subscriberId: exchange-a.local
+      registryUrl: http://exchange-registry:8081
+      plugins: *handshakePlugins
+      settings:
+        signalsApiUrl: http://signals-api:2742
+        signalsSearchUrl: http://signals-search-api:3100
+        signalsSearchApiKeyEnv: SIGNALS_SEARCH_API_KEY
+  # Exchange console (R2.10): the Operator's web app over the Operator APIs.
+  # Internal only, like the APIs.
+  - name: exchangeConsole
+    path: /exchange/console/
+    handler:
+      type: exchangeConsole
+      subscriberId: exchange-a.local
+      settings:
+        issuer: http://localhost:8080/realms/bluedots
+        clientId: exchange-console

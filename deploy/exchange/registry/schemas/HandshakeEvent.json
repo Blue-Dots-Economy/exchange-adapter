@@ -1,0 +1,40 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "HandshakeEvent",
+  "type": "object",
+  "required": ["HandshakeEvent"],
+  "properties": { "HandshakeEvent": { "$ref": "#/definitions/HandshakeEvent" } },
+
+  "definitions": {
+
+    "HandshakeEvent": {
+      "description": "One change to an agreement with another exchange, made through the Operator APIs or by a message from that exchange. Written once, never updated.",
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["exchangeId", "action", "actor", "result", "time"],
+      "properties": {
+        "exchangeId": { "$ref": "#/definitions/ParticipantId" },
+        "requestId": { "type": "string" },
+        "action": {
+          "type": "string",
+          "enum": ["connect", "request_received", "approve", "reject", "accepted_received", "suspend", "resume", "mappings", "remove", "resend"]
+        },
+        "actor": { "description": "The Operator's username, or peer for a message from the other exchange.", "type": "string", "maxLength": 255 },
+        "statusBefore": { "type": "string" },
+        "statusAfter": { "type": "string" },
+        "schemaPacks": { "type": "array", "items": { "type": "string", "maxLength": 2000 } },
+        "result": { "type": "string", "enum": ["ok", "error"] },
+        "error": { "type": "string", "maxLength": 1000 },
+        "time": { "type": "string" }
+      }
+    },
+
+    "ParticipantId": { "type": "string", "maxLength": 253, "pattern": "^[a-z0-9][a-z0-9._:-]{2,252}$" }
+  },
+
+  "_osConfig": {
+    "indexFields":  ["exchangeId", "action"],
+    "roles":        ["registryOperator"],
+    "systemFields": ["osCreatedAt", "osUpdatedAt", "osCreatedBy", "osUpdatedBy"]
+  }
+}

@@ -1,3 +1,14 @@
+# Exchange console (R2.10): built here, embedded in the server by pkg/exchange/console.
+FROM node:24-bookworm-slim AS console
+
+WORKDIR /workspace/app/console
+RUN corepack enable
+COPY console/package.json console/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY console/index.html console/tsconfig.json console/vite.config.ts ./
+COPY console/src ./src
+RUN mkdir -p ../pkg/exchange/console/dist && pnpm build
+
 FROM golang:1.26.12-bookworm AS builder
 
 WORKDIR /workspace/app
@@ -11,6 +22,7 @@ COPY install/build-plugins.sh ./install/build-plugins.sh
 COPY install/scripts/version-vars.sh ./install/scripts/version-vars.sh
 COPY go.mod .
 COPY go.sum .
+COPY --from=console /workspace/app/pkg/exchange/console/dist/ ./pkg/exchange/console/dist/
 
 RUN go mod download
 

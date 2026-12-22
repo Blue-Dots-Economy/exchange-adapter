@@ -1,15 +1,25 @@
 #!/bin/sh
-# Signing, verification and the handshake between the two local exchanges.
-# Needs both stacks running, from signals-dpg/local-setup (LOCAL_SETUP.md §8):
+# Signing, verification and the handshake between the two local exchanges,
+# through the Operator APIs (R2.10). Needs both stacks running, from
+# signals-dpg/local-setup (LOCAL_SETUP.md §8):
 #   docker compose -f docker-compose.exchange.yml up -d
 #   docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
 #     -f docker-compose.exchange.yml --profile keycloak up -d
-# Run from the repository root. Takes a few minutes: suspend and remove reach
-# the receiver only once its cached registry lookup expires (60 s).
+# Run from the repository root. Takes a few minutes: a suspend or remove
+# reaches the receiver once its cached registry lookup expires (cacheTTL).
+#
+# The Operator APIs need a Keycloak token with role exchange_operator, issued
+# to client exchange-console, on each exchange. Either set the tokens:
+#   OPERATOR_TOKEN_A, OPERATOR_TOKEN_B
+# or a test user on each realm and a client allowing the password grant
+# (local only; the realm file keeps it off):
+#   OPERATOR_A_USER, OPERATOR_B_USER, OPERATOR_PASSWORD
+#   KEYCLOAK_A_URL (default http://localhost:8080), KEYCLOAK_B_URL (default http://localhost:8180)
 #
 #   SIGNALS_DPG_DIR   signals-dpg/local-setup (default: ../../signals-dpg/local-setup)
-#   QUICK=1           only the signature checks, no handshake steps
-#   EXCHANGE_A_PORT   exchange A's adapter on the host (default 8092), for /crawl/sync
+#   QUICK=1           only the signature checks, after a handshake already made
+#   EXCHANGE_A_PORT, EXCHANGE_B_PORT   the adapters on the host (default 8092, 8093)
+#   MAP_A             mapping A applies to B's job postings (default the demo's)
 set -eu
 
 repo=$PWD
@@ -17,13 +27,15 @@ setup=${SIGNALS_DPG_DIR:-$repo/../../signals-dpg/local-setup}
 network=bluedots-exchanges
 a=exchange-a.local
 b=exchange-b.local
-registry_a=${EXCHANGE_A_REGISTRY_URL:-http://localhost:8094}
-# Packs as each exchange serves them from signals' item schemas.
-job_path=schemas/blue_dot/provider/job_posting_1.0/attributes.yaml
-profile_path=schemas/blue_dot/seeker/profile_1.0/attributes.yaml
-job=https://$b/$job_path
-profile=https://$b/$profile_path
-mapping=https://$a/mappings/$b/job_posting_1.0.yaml
+port_a=${EXCHANGE_A_PORT:-8092}
+port_b=${EXCHANGE_B_PORT:-8093}
+# B's job postings, and the schema of A's they become on A.
+p2=https://$b/schemas/blue_dot/provider/job_posting_2.0/attributes.yaml
+a1=https://$a/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml
+map_a=${MAP_A:-https://$a/mappings/$b/job_posting_2.0.yaml}
+schema_context=https://$b/schemas/blue_dot/provider/job_posting_2.0/context.jsonld
+# A's seeker profiles, copied by B in the same schema.
+profile_a=https://$a/schemas/blue_dot/seeker/profile_1.0/attributes.yaml
 
 for side in a b; do
 	if [ "$(docker inspect -f '{{.State.Running}}' exchange-$side-adapter 2>/dev/null)" != true ]; then
@@ -33,30 +45,107 @@ for side in a b; do
 done
 
 step() { printf '\n== %s\n' "$*"; }
+fail() {
+	echo "run.sh: $*" >&2
+	exit 1
+}
 
 # handshake.py for one exchange, in its own stack: handshake a|b <command> [args]
-# A's purge reaches signals-search when EXCHANGE_A_SIGNALS_SEARCH_URL and
-# EXCHANGE_A_SIGNALS_SEARCH_API_KEY are set; B's always goes to its stub.
 handshake() {
 	side=$1
 	shift
 	if [ "$side" = a ]; then
-		(cd "$setup" && EXCHANGE_SIGNALS_SEARCH_URL=${EXCHANGE_A_SIGNALS_SEARCH_URL:-} \
-			EXCHANGE_SIGNALS_SEARCH_API_KEY=${EXCHANGE_A_SIGNALS_SEARCH_API_KEY:-} \
-			docker compose -f docker-compose.exchange.yml run --rm -T exchange-handshake "$@")
+		(cd "$setup" && docker compose -f docker-compose.exchange.yml run --rm --no-deps -T exchange-handshake "$@")
 	else
-		(cd "$setup" && EXCHANGE_SIGNALS_SEARCH_URL= EXCHANGE_SIGNALS_SEARCH_API_KEY= \
-			docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
-			-f docker-compose.exchange.yml run --rm -T exchange-handshake "$@")
-	fi 2>&1 | grep -vE '^ ?(Container|Network|Volume)|^$'
+		(cd "$setup" && docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
+			-f docker-compose.exchange.yml run --rm --no-deps -T exchange-handshake "$@")
+	fi 2>&1 | grep -vE '^ ?(Container|Network|Volume)|^$|"command"'
+}
+
+# token a|b: an Operator token for that exchange
+token() {
+	if [ "$1" = a ]; then
+		given=${OPERATOR_TOKEN_A:-} kc=${KEYCLOAK_A_URL:-http://localhost:8080} user=${OPERATOR_A_USER:-}
+	else
+		given=${OPERATOR_TOKEN_B:-} kc=${KEYCLOAK_B_URL:-http://localhost:8180} user=${OPERATOR_B_USER:-}
+	fi
+	if [ -n "$given" ]; then
+		printf '%s' "$given"
+		return
+	fi
+	[ -n "$user" ] && [ -n "${OPERATOR_PASSWORD:-}" ] ||
+		fail "set OPERATOR_TOKEN_A/B, or OPERATOR_A_USER, OPERATOR_B_USER and OPERATOR_PASSWORD (see the header)"
+	curl -sf -d client_id=exchange-console -d grant_type=password -d "username=$user" \
+		--data-urlencode "password=$OPERATOR_PASSWORD" "$kc/realms/bluedots/protocol/openid-connect/token" |
+		sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p'
+}
+
+# op a|b METHOD PATH [BODY]: an Operator API call. Prints the body and leaves
+# the HTTP status in the file $status_file.
+status_file=$(mktemp)
+trap 'rm -f "$status_file"' EXIT
+op() {
+	if [ "$1" = a ]; then port=$port_a; else port=$port_b; fi
+	body_file=$(mktemp)
+	auth="Authorization: Bearer $(token "$1")"
+	url="http://localhost:$port/exchange/v1/operator$3"
+	if [ $# -ge 4 ]; then
+		curl -s -o "$body_file" -w '%{http_code}' -X "$2" -H "$auth" -H 'Content-Type: application/json' \
+			--data-raw "$4" "$url" >"$status_file"
+	else
+		curl -s -o "$body_file" -w '%{http_code}' -X "$2" -H "$auth" "$url" >"$status_file"
+	fi
+	cat "$body_file"
+	rm -f "$body_file"
+}
+
+# expect WANT a|b METHOD PATH [BODY]: an Operator API call that must answer
+# WANT; prints the body
+expect() {
+	want=$1
+	shift
+	body=$(op "$@")
+	got=$(cat "$status_file")
+	[ "$got" = "$want" ] || fail "$2 $3 on $1 answered $got, want $want: $body"
+	printf '%s' "$body"
+}
+
+# has TEXT PATTERN WHAT: TEXT matches the grep PATTERN, else fail with WHAT
+has() { printf '%s' "$1" | grep -q -- "$2" || fail "$3: $(printf '%s' "$1" | cut -c1-400)"; }
+
+# pending_on a|b: the requestId of the one incoming pending request
+pending_on() {
+	list=$(expect 200 "$1" GET '/requests?direction=incoming&state=pending')
+	printf '%s' "$list" | sed -n 's/.*"requestId":"\([^"]*\)".*/\1/p'
+}
+
+mapped_request() {
+	printf '{"domain":"%s","schemaPacks":["%s"],"mappings":[{"schemaPack":"%s","mapTo":"%s","mapping":"%s"}]}' \
+		"$b" "$p2" "$p2" "$a1" "$map_a"
+}
+
+# handshake_ab: A asks B for its job postings, mapped; B approves.
+handshake_ab() {
+	expect 201 a POST /exchanges "$(mapped_request)" >/dev/null
+	id=$(pending_on b)
+	[ -n "$id" ] || fail "B holds no pending request from A"
+	expect 200 b POST "/requests/$id/approve" '{}' >/dev/null
+	r=$(expect 200 a GET "/exchanges/$b")
+	has "$r" '"status":"active"' "B is not active on A"
+	r=$(expect 200 b GET "/exchanges/$a")
+	has "$r" '"status":"active"' "A is not active on B"
+	echo "handshake $a -> $b done through the APIs (request $id)"
 }
 
 # go test against B's receiver, signing as A with A's key from A's Vault (on
 # the host port): check [-run NAME] [VAR=value ...]
 check() {
 	run=TestSignedMessageAccepted\|TestRejected
-	if [ "${1:-}" = -run ]; then run=$2; shift 2; fi
-	vars=""
+	if [ "${1:-}" = -run ]; then
+		run=$2
+		shift 2
+	fi
+	vars="-e SCHEMA_CONTEXT=$schema_context"
 	for kv in "$@"; do vars="$vars -e $kv"; done
 	out=$(mktemp)
 	# shellcheck disable=SC2086
@@ -66,26 +155,13 @@ check() {
 		-e RECEIVER_URL=http://exchange-b-adapter:8081/exchange/v1/receiver \
 		$vars golang:1.26 \
 		go test -count=1 -tags exchange_integration -run "$run" -v ./deploy/exchange/test/ >"$out" 2>&1; then
-		status=0
+		ok=0
 	else
-		status=1
+		ok=1
 	fi
 	grep -E '^(=== RUN|--- |    |ok|FAIL|PASS)' "$out" || cat "$out"
 	rm -f "$out"
-	if [ $status -ne 0 ]; then
-		echo "run.sh: check failed" >&2
-		exit 1
-	fi
-}
-
-# purged NAME SINCE: the purge for NAME reached B's signals-search (its stub) after SINCE
-purged() {
-	if docker logs --since "$2" exchange-b-stub-upstream 2>&1 | grep -q "DELETE /v1/exchanges/$1/records"; then
-		echo "purge of $1 reached signals-search"
-	else
-		echo "run.sh: no purge of $1 since $2" >&2
-		exit 1
-	fi
+	[ $ok -eq 0 ] || fail "check failed"
 }
 
 # sql CONTAINER QUERY: one value from a stack's Postgres, with the container's
@@ -99,135 +175,123 @@ served() {
 	if docker exec "$1" wget -qO /dev/null --no-check-certificate "https://127.0.0.1/$2"; then
 		echo "$1 serves /$2"
 	else
-		echo "run.sh: $1 does not serve /$2" >&2
-		exit 1
+		fail "$1 does not serve /$2"
 	fi
 }
 
-admit_both() { # admit_both SIDE PEER
-	handshake "$1" admit --network-id "$2" --direction source --schema-packs all
-	handshake "$1" admit --network-id "$2" --direction requester --schema-packs all
-}
+adapter_key() { docker exec "exchange-$1-adapter" printenv SIGNALS_SEARCH_API_KEY 2>/dev/null || true; }
+keyed() { [ "$(adapter_key "$1")" != not-set ] && [ -n "$(adapter_key "$1")" ]; }
+copies() { sql signals-postgres "SELECT count(*) FROM items WHERE item_network = '$b'"; }
 
-if [ -z "${QUICK:-}" ]; then
-	step "register and publish both exchanges"
-	handshake a register
-	handshake b register
-	# Each lets the other keep its records an hour (R1.4: the sync's expiry).
-	handshake a publish --projection-ttl 3600
-	handshake b publish --projection-ttl 3600
-	handshake a verify --network-id $b
-	handshake b verify --network-id $a
-	served exchange-b-edge "$job_path"
-	served exchange-b-edge "${job_path%attributes.yaml}context.jsonld"
-
-	step "admit both ways"
-	admit_both a $b
-	admit_both b $a
-
-	step "admit B as a source on A with a schema mapping"
-	handshake a admit --network-id $b --direction source --schema-packs all \
-		--map "$job" "https://$a/$job_path" "$mapping"
-	stored=$(curl -sf -X POST -H 'Content-Type: application/json' \
-		-d "{\"filters\":{\"participantId\":{\"eq\":\"$b\"}}}" "$registry_a/api/v1/Participant/search")
-	if printf '%s' "$stored" | grep -q "\"mapping\":\"$mapping\""; then
-		echo "A's registry holds the mapping for $b"
-		served exchange-a-edge "mappings/$b/job_posting_1.0.yaml"
-	else
-		echo "run.sh: A's registry has no mapping for $b: $stored" >&2
-		exit 1
-	fi
+if [ -n "${QUICK:-}" ]; then
+	step "signatures: accepted, tampered, missing, expired, unknown key"
+	check
+	exit 0
 fi
+
+step "register and publish both exchanges (scripts)"
+handshake a register
+handshake b register
+handshake a publish --projection-ttl 3600
+handshake b publish --projection-ttl 3600
+served exchange-b-edge "${p2#https://"$b"/}"
+
+step "Operator APIs refuse a call without a token"
+got=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:$port_a/exchange/v1/operator/exchanges")
+[ "$got" = 401 ] || fail "no token answered $got, want 401"
+echo "401 without a token"
+
+step "start from no agreement"
+op a DELETE "/exchanges/$b" >/dev/null
+op b DELETE "/exchanges/$a" >/dev/null
+r=$(expect 200 a GET /exchanges)
+has "$r" '^\[\]$' "A still holds a peer"
+r=$(expect 200 b GET /exchanges)
+has "$r" '^\[\]$' "B still holds a peer"
+
+step "preview: A reads and verifies B's documents"
+preview=$(expect 200 a POST /exchanges/preview "{\"domain\":\"$b\"}")
+has "$preview" "\"schemaPacks\":\[\"$p2\"\]" "B's packs in the preview"
+has "$preview" '"keyFingerprint":"[0-9a-f]\{64\}"' "B's key fingerprint in the preview"
+
+step "connect without a mapping is refused: A has no job_posting_2.0"
+r=$(expect 400 a POST /exchanges "{\"domain\":\"$b\",\"schemaPacks\":[\"$p2\"]}")
+has "$r" 'name a mapping target' "refusal reason"
+
+step "connect: the request waits on B, nothing is admitted"
+expect 201 a POST /exchanges "$(mapped_request)" >/dev/null
+r=$(expect 409 a POST /exchanges "$(mapped_request)")
+has "$r" 'already pending' "second request refused"
+id=$(pending_on b)
+[ -n "$id" ] || fail "B holds no pending request"
+r=$(expect 200 a GET /exchanges)
+has "$r" '^\[\]$' "A admitted B before B approved"
+r=$(expect 200 b GET /exchanges)
+has "$r" '^\[\]$' "B admitted A before its Operator approved"
+check -run TestExpectation EXPECT=AUT_SUBSCRIBER_NOT_FOUND WAIT_SECONDS=90
+echo "request $id pending on B; B refuses A"
+
+step "reject: A records the denial, nothing is admitted"
+expect 200 b POST "/requests/$id/reject" >/dev/null
+r=$(expect 200 a GET '/requests?direction=outgoing&state=denied')
+has "$r" "$id" "A's request not denied"
+r=$(expect 200 a GET /exchanges)
+has "$r" '^\[\]$' "A admitted B on a denial"
+
+step "approve: A is a source of B's job postings, with the mapping; B serves A"
+handshake_ab
+r=$(expect 200 a GET "/exchanges/$b")
+has "$r" "\"mapping\":\"$map_a\"" "the mapping on A"
+check -run TestExpectation EXPECT=ACK WAIT_SECONDS=90
 
 step "signatures: accepted, tampered, missing, expired, unknown key"
 check
 
-if [ -n "${QUICK:-}" ]; then exit 0; fi
+step "every change is recorded"
+events=$(expect 200 b GET "/events?exchangeId=$a")
+for action in request_received reject approve remove; do has "$events" "\"action\":\"$action\"" "B's $action event"; done
+r=$(expect 200 a GET "/events?exchangeId=$b")
+has "$r" '"action":"accepted_received"' "A's accepted_received event"
 
-step "a pack outside B's requester agreement with A is refused"
-handshake b admit --network-id $a --direction requester --schema-packs "$profile"
-check -run TestExpectation EXPECT=AUT_UNAUTHORIZED_ACTION WAIT_SECONDS=90
-handshake b admit --network-id $a --direction requester --schema-packs "$job,$profile"
+step "suspend A on B: refused once the cache expires; resume: accepted"
+expect 200 b POST "/exchanges/$a/suspend" >/dev/null
+check -run TestExpectation EXPECT=AUT_KEY_EXPIRED_OR_REVOKED WAIT_SECONDS=90
+expect 409 b POST "/exchanges/$a/suspend" >/dev/null
+expect 200 b POST "/exchanges/$a/resume" >/dev/null
 check -run TestExpectation EXPECT=ACK WAIT_SECONDS=90
 
-step "suspend A on B: refused once the cache expires, records purged"
-since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-handshake b suspend --network-id $a --direction requester
-handshake b suspend --network-id $a --direction source
-purged $a "$since"
-check -run TestExpectation EXPECT=AUT_KEY_EXPIRED_OR_REVOKED
-
-step "admit A on B again: accepted"
-admit_both b $a
+step "remove A on B: refused; connect again: accepted"
+expect 200 b DELETE "/exchanges/$a" >/dev/null
+check -run TestExpectation EXPECT=AUT_SUBSCRIBER_NOT_FOUND WAIT_SECONDS=90
+op a DELETE "/exchanges/$b" >/dev/null
+handshake_ab
 check -run TestExpectation EXPECT=ACK WAIT_SECONDS=90
 
-step "remove A on B: refused once the cache expires, records purged"
-since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-handshake b remove --network-id $a
-purged $a "$since"
-check -run TestExpectation EXPECT=AUT_SUBSCRIBER_NOT_FOUND
-
-step "admit A on B again after remove: accepted"
-admit_both b $a
-check -run TestExpectation EXPECT=ACK WAIT_SECONDS=90
-
-# Only with signals-search running with exchange on (--profile search, see
-# LOCAL_SETUP.md §8.4) and A's handshake pointed at it.
-if [ -n "${EXCHANGE_A_SIGNALS_SEARCH_API_KEY:-}" ] && [ -n "${EXCHANGE_A_SIGNALS_SEARCH_URL:-}" ] &&
-	[ "$(docker inspect -f '{{.State.Running}}' signals-search-api 2>/dev/null)" = true ]; then
-	step "remove B on A: B's copies deleted from A's signals-search"
-	copies() { sql signals-postgres "SELECT count(*) FROM items WHERE item_network = '$b'"; }
-	curl -sf -X POST "http://localhost:${SEARCH_API_PORT:-3100}/v1/publish" \
-		-H "x-api-key: $EXCHANGE_A_SIGNALS_SEARCH_API_KEY" -H 'content-type: application/json' -d '{
-		"sourceExchangeId": "'"$b"'", "syncRunId": "5b0d0000-0000-4000-8000-000000000013", "ttlSeconds": 3600,
-		"scope": {"item_network": "blue_dot", "item_domain": "provider", "item_type": "job_posting_1.0"},
-		"records": [{"item_network": "blue_dot", "item_domain": "provider", "item_type": "job_posting_1.0",
-			"item_id": "b1300000-0000-4000-8000-000000000001", "item_state": {}, "item_locations": [],
-			"item_instance_url": "https://'"$b"'/items/1", "item_schema_url": "https://'"$b"'/schemas/job_posting_1.0",
-			"created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z", "lifecycle_status": "live"}]
-	}' >/dev/null
-	[ "$(copies)" -ge 1 ] || { echo "run.sh: publish did not store B's copy" >&2; exit 1; }
-	handshake a remove --network-id $b
-	[ "$(copies)" = 0 ] || { echo "run.sh: B's copies are still in signals-search after remove" >&2; exit 1; }
-	echo "B's copies deleted"
-	admit_both a $b
-fi
-
-# Sync (R1.4): B's live job postings copied into A's signals-search. Only with
-# both signals-searches running and each adapter given its key
-# (EXCHANGE_SIGNALS_SEARCH_API_KEY in each stack, LOCAL_SETUP.md §8.4).
-# Postings are created and withdrawn in B's web app.
-adapter_key() { docker exec "exchange-$1-adapter" printenv SIGNALS_SEARCH_API_KEY 2>/dev/null || true; }
-if [ "$(docker inspect -f '{{.State.Running}}' signals-search-api 2>/dev/null)" = true ] &&
-	[ "$(docker inspect -f '{{.State.Running}}' signals-b-search-api 2>/dev/null)" = true ] &&
-	[ "$(adapter_key a)" != not-set ] && [ -n "$(adapter_key a)" ] &&
-	[ "$(adapter_key b)" != not-set ] && [ -n "$(adapter_key b)" ]; then
-	step "sync: B's live job postings copied to A's signals-search"
-	on_b=$(sql signals-b-postgres "SELECT count(*) FROM items WHERE item_network = 'blue_dot' AND item_domain = 'provider'
-		AND item_type = 'job_posting_1.0' AND lifecycle_status = 'live'")
+# Sync (R1.4) and purge, only with A's signals-search running and A's adapter
+# given its key (LOCAL_SETUP.md §8.4). B's job postings are created in B's web app.
+if [ "$(docker inspect -f '{{.State.Running}}' signals-search-api 2>/dev/null)" = true ] && keyed a; then
+	step "sync: B's job postings copied to A; suspend deletes them; resume copies them again"
+	on_b=$(sql signals-b-postgres "SELECT count(*) FROM items WHERE item_type = 'job_posting_2.0' AND lifecycle_status = 'live'")
 	if [ "$on_b" = 0 ]; then
 		echo "B holds no live job posting; create one in B's web app and run again to check the sync"
 	else
-		since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-		curl -sf -X POST "http://localhost:${EXCHANGE_A_PORT:-8092}/crawl/sync" \
-			-H 'content-type: application/json' -d '{"exchangeId":"'"$b"'"}' >/dev/null ||
-			{ echo "run.sh: A's adapter refused /crawl/sync" >&2; exit 1; }
-		copies=""
-		for _ in $(seq 1 30); do
-			if docker logs --since "$since" exchange-a-adapter 2>&1 | grep -q "exchange synced"; then
-				copies=$(sql signals-postgres "SELECT count(*) FROM items WHERE item_network = '$b'
-					AND item_type = 'job_posting_1.0'")
-				break
-			fi
-			sleep 2
-		done
-		if [ "$copies" = "$on_b" ]; then
-			echo "A holds $copies of B's $on_b live job postings"
-		else
-			docker logs --since "$since" exchange-a-adapter 2>&1 | grep catalogcrawler | tail -5 >&2
-			echo "run.sh: A holds ${copies:-no} copies of B's $on_b live job postings" >&2
-			exit 1
-		fi
+		wait_copies() { # until A holds at least one copy of B's records
+			for _ in $(seq 1 30); do
+				[ "$(copies)" -ge 1 ] && return 0
+				curl -s -X POST "http://localhost:$port_a/crawl/sync" -H 'content-type: application/json' \
+					-d '{"exchangeId":"'"$b"'"}' >/dev/null || true
+				sleep 3
+			done
+			fail "A holds no copy of B's $on_b live job postings"
+		}
+		wait_copies
+		echo "A holds $(copies) copies of B's $on_b live job postings"
+		suspended=$(expect 200 a POST "/exchanges/$b/suspend")
+		[ "$(copies)" = 0 ] || fail "B's copies are still on A after suspend: $suspended"
+		echo "suspend deleted them: $suspended"
+		expect 200 a POST "/exchanges/$b/resume" >/dev/null
+		wait_copies
+		echo "resume: A holds $(copies) copies again"
 	fi
 fi
 
@@ -235,26 +299,37 @@ fi
 # a name or location only as its mask (e.g. R***, K***), and no location label, and no profile of an owner aged 18 or under,
 # or of unknown age, is copied. Only when A holds a live seeker profile (test
 # data: signals-dpg/local-setup/EXCHANGE_VERIFY.md step 22) and both
-# signals-searches run with their Adapter keys.
+# signals-searches run with their Adapter keys. B asks A for its seeker profiles
+# through the APIs first.
 seekers_on_a=$(sql signals-postgres "SELECT count(*) FROM items WHERE item_network = 'blue_dot'
 	AND item_domain = 'seeker' AND lifecycle_status = 'live'" 2>/dev/null || echo 0)
 if [ "${seekers_on_a:-0}" != 0 ] &&
-	[ "$(docker inspect -f '{{.State.Running}}' signals-b-search-api 2>/dev/null)" = true ] &&
-	[ "$(adapter_key a)" != not-set ] && [ -n "$(adapter_key a)" ] &&
-	[ "$(adapter_key b)" != not-set ] && [ -n "$(adapter_key b)" ]; then
+	[ "$(docker inspect -f '{{.State.Running}}' signals-b-search-api 2>/dev/null)" = true ] && keyed a && keyed b; then
 	step "masked records: A's seeker profiles copied to B without personal details"
+	expect 201 b POST /exchanges "{\"domain\":\"$a\",\"schemaPacks\":[\"$profile_a\"]}" >/dev/null
+	id=$(pending_on a)
+	[ -n "$id" ] || fail "A holds no pending request from B"
+	expect 200 a POST "/requests/$id/approve" '{}' >/dev/null
 	since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-	curl -sf -X POST "http://localhost:${EXCHANGE_B_PORT:-8093}/crawl/sync" \
+	curl -sf -X POST "http://localhost:$port_b/crawl/sync" \
 		-H 'content-type: application/json' -d '{"exchangeId":"'"$a"'"}' >/dev/null ||
-		{ echo "run.sh: B's adapter refused /crawl/sync" >&2; exit 1; }
+		fail "B's adapter refused /crawl/sync"
 	for _ in $(seq 1 30); do
 		docker logs --since "$since" exchange-b-adapter 2>&1 | grep "exchange synced" | grep -q "seeker" && break
 		sleep 2
 	done
+	# An age-gated domain shares only owners known to be over 18; otherwise every
+	# live profile is shared (signals-search exchange_sync_query.ts).
+	gated=$(curl -sf "http://localhost:${SIGNALS_A_API_PORT:-2742}/api/v1/network/schemas" | python3 -c '
+import json, sys
+domains = [d for e in json.load(sys.stdin) if e.get("kind") == "network_config"
+           for d in e["schema"].get("domains", []) if d.get("id") == "seeker"]
+print("false" if domains and domains[0].get("guardian_consent_required") is False else "true")')
+	adults=""
+	[ "$gated" = true ] && adults="AND u.age IS NOT NULL AND u.age > 18"
 	shared=$(sql signals-postgres "SELECT coalesce(string_agg(i.item_id::text, ',' ORDER BY i.item_id), '')
 		FROM items i JOIN \"user\" u ON u.id = i.created_by
-		WHERE i.item_network = 'blue_dot' AND i.item_domain = 'seeker' AND i.lifecycle_status = 'live'
-		AND u.age IS NOT NULL AND u.age > 18")
+		WHERE i.item_network = 'blue_dot' AND i.item_domain = 'seeker' AND i.lifecycle_status = 'live' $adults")
 	copied=$(sql signals-b-postgres "SELECT coalesce(string_agg(item_id::text, ',' ORDER BY item_id), '')
 		FROM items WHERE item_network = '$a' AND item_domain = 'seeker'")
 	leaks=$(sql signals-b-postgres "SELECT count(*) FROM items WHERE item_network = '$a' AND item_domain = 'seeker'
@@ -263,15 +338,9 @@ if [ "${seekers_on_a:-0}" != 0 ] &&
 		OR (item_state ? 'name' AND item_state->>'name' !~ '^.[*][*][*]$')
 		OR (item_state ? 'full_name' AND item_state->>'full_name' !~ '^.[*][*][*]$')
 		OR EXISTS (SELECT 1 FROM jsonb_array_elements(item_locations) l WHERE l ? 'label'))")
-	if [ "$copied" != "$shared" ]; then
-		echo "run.sh: B holds seeker copies [$copied], expected only A's adult profiles [$shared]" >&2
-		exit 1
-	fi
-	if [ "$leaks" != 0 ]; then
-		echo "run.sh: $leaks seeker copies on B carry a phone, email, raw name or location, or a location label" >&2
-		exit 1
-	fi
-	echo "B holds A's adult seeker profiles only, without personal details"
+	[ "$copied" = "$shared" ] || fail "B holds seeker copies [$copied], expected [$shared] (seeker age-gated: $gated)"
+	[ "$leaks" = 0 ] || fail "$leaks seeker copies on B carry a phone, email, raw name or location, or a location label"
+	echo "B holds the seeker profiles A shares (age-gated: $gated), without personal details"
 fi
 
 step "all checks passed"

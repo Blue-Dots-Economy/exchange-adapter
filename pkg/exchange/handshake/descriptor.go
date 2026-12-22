@@ -1,0 +1,353 @@
+package handshake
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const (
+	descriptorVersion   = "1.0"
+	maxDocumentBytes    = 1 << 20
+	maxClockSkew        = 300 * time.Second
+	wellKnownJWKS       = "/.well-known/jwks.json"
+	defaultDescriptorAt = "/.well-known/exchange"
+)
+
+var (
+	networkIDPattern = regexp.MustCompile(`^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$`)
+	// A Sunbird RC record id: the peer's key is filed under it.
+	recordIDPattern = regexp.MustCompile(`^1-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	utcPattern      = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$`)
+)
+
+// Peer is another exchange's published documents, verified against each other.
+type Peer struct {
+	Descriptor  map[string]any
+	Keys        map[string]ed25519.PublicKey
+	SchemaPacks []string
+}
+
+// NetworkID is the exchange id the descriptor names.
+func (p *Peer) NetworkID() string { s, _ := p.Descriptor["networkId"].(string); return s }
+
+// Name is the descriptor's display name.
+func (p *Peer) Name() string { s, _ := p.Descriptor["name"].(string); return s }
+
+// Status is the descriptor's own status: Active, Suspended or Retired.
+func (p *Peer) Status() string { s, _ := p.Descriptor["status"].(string); return s }
+
+// Revision is the descriptor's revision.
+func (p *Peer) Revision() int64 { return intOf(p.Descriptor["revision"]) }
+
+// KeyID is the key the descriptor's signature names.
+func (p *Peer) KeyID() string { s, _ := SignatureOf(p.Descriptor); return s.KeyID }
+
+// Fingerprint is the SHA-256 of the signing key, as hex, for an Operator to compare.
+func (p *Peer) Fingerprint() string {
+	k, ok := p.Keys[p.KeyID()]
+	if !ok {
+		return ""
+	}
+	sum := sha256.Sum256(k)
+	return hex.EncodeToString(sum[:])
+}
+
+// Fetcher retrieves and verifies another exchange's documents over HTTPS.
+type Fetcher struct {
+	Client         *http.Client
+	DescriptorPath string
+	Scheme         string // https, except in tests
+	Now            func() time.Time
+}
+
+// Fetch reads a network's descriptor, JWKS and schema packs and checks them
+// as handshake.py's Fetcher does.
+func (f *Fetcher) Fetch(ctx context.Context, networkID string) (*Peer, error) {
+	if !networkIDPattern.MatchString(networkID) {
+		return nil, fmt.Errorf("%q is not a lowercase DNS domain", networkID)
+	}
+	path := f.DescriptorPath
+	if path == "" {
+		path = defaultDescriptorAt
+	}
+	descriptor, err := f.get(ctx, networkID, path)
+	if err != nil {
+		return nil, err
+	}
+	keyset, err := f.get(ctx, networkID, wellKnownJWKS)
+	if err != nil {
+		return nil, err
+	}
+	if id, _ := descriptor["networkId"].(string); id != networkID {
+		return nil, fmt.Errorf("%s publishes a descriptor for %q", networkID, id)
+	}
+	now := time.Now
+	if f.Now != nil {
+		now = f.Now
+	}
+	if err := ValidateDescriptor(descriptor, now()); err != nil {
+		return nil, err
+	}
+	keys, err := ValidateKeyset(keyset)
+	if err != nil {
+		return nil, err
+	}
+	if err := Verify(descriptor, keys); err != nil {
+		return nil, err
+	}
+	where, _ := url.Parse(descriptor["schemaPacks"].(string))
+	served, err := f.get(ctx, networkID, where.RequestURI())
+	if err != nil {
+		return nil, err
+	}
+	packs, err := ValidateSchemaPacks(served["schemaPacks"])
+	if err != nil {
+		return nil, err
+	}
+	return &Peer{Descriptor: descriptor, Keys: keys, SchemaPacks: packs}, nil
+}
+
+func (f *Fetcher) get(ctx context.Context, networkID, path string) (map[string]any, error) {
+	scheme := f.Scheme
+	if scheme == "" {
+		scheme = "https"
+	}
+	where := scheme + "://" + networkID + path
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, where, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	client := f.Client
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetching %s: %w", where, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s returned %s", where, resp.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDocumentBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", where, err)
+	}
+	if len(body) > maxDocumentBytes {
+		return nil, fmt.Errorf("%s is larger than %d bytes", where, maxDocumentBytes)
+	}
+	doc, err := Decode(body)
+	if err != nil {
+		return nil, fmt.Errorf("parsing %s: %w", where, err)
+	}
+	return doc, nil
+}
+
+// ValidateKeyset checks a JWKS and returns its Ed25519 keys by kid. Duplicate kids are refused.
+func ValidateKeyset(keyset map[string]any) (map[string]ed25519.PublicKey, error) {
+	entries, ok := keyset["keys"].([]any)
+	if !ok {
+		return nil, errors.New("JWKS is not an object with a keys array")
+	}
+	found := map[string]ed25519.PublicKey{}
+	seen := map[string]bool{}
+	for _, e := range entries {
+		entry, ok := e.(map[string]any)
+		kid, _ := entry["kid"].(string)
+		if !ok || strings.TrimSpace(kid) == "" {
+			return nil, errors.New("JWKS holds a key without a kid")
+		}
+		if seen[kid] {
+			return nil, fmt.Errorf("JWKS holds two keys with kid %q", kid)
+		}
+		seen[kid] = true
+		if entry["kty"] != "OKP" || entry["crv"] != "Ed25519" {
+			continue
+		}
+		if alg, ok := entry["alg"]; ok && alg != Algorithm {
+			return nil, fmt.Errorf("key %q declares alg %v", kid, alg)
+		}
+		if use, ok := entry["use"]; ok && use != "sig" {
+			return nil, fmt.Errorf("key %q is not a signing key", kid)
+		}
+		x, _ := entry["x"].(string)
+		raw, err := unb64url(x)
+		if err != nil || len(raw) != ed25519.PublicKeySize {
+			return nil, fmt.Errorf("key %q is not a 32-byte Ed25519 key", kid)
+		}
+		found[kid] = ed25519.PublicKey(raw)
+	}
+	return found, nil
+}
+
+// ValidateSchemaPacks checks the schemaPacks list: distinct https URLs.
+func ValidateSchemaPacks(v any) ([]string, error) {
+	list, ok := v.([]any)
+	if !ok {
+		return nil, errors.New("schema packs is not a list of distinct https URLs")
+	}
+	seen := map[string]bool{}
+	packs := make([]string, 0, len(list))
+	for _, p := range list {
+		s, ok := p.(string)
+		if !ok || !isHTTPSURL(s) || seen[s] {
+			return nil, errors.New("schema packs is not a list of distinct https URLs")
+		}
+		seen[s] = true
+		packs = append(packs, s)
+	}
+	return packs, nil
+}
+
+// ValidateDescriptor checks the descriptor contract, as handshake.py's validate_descriptor does.
+func ValidateDescriptor(d map[string]any, now time.Time) error {
+	need := func(ok bool, format string, args ...any) error {
+		if !ok {
+			return fmt.Errorf(format, args...)
+		}
+		return nil
+	}
+	id, _ := d["networkId"].(string)
+	operator, _ := d["operator"].(map[string]any)
+	opName, _ := operator["name"].(string)
+	services, _ := d["services"].(map[string]any)
+	discovery, _ := services["discovery"].(string)
+	packs, _ := d["schemaPacks"].(string)
+	issued, issuedErr := parseUTC(d["issuedAt"])
+	checks := []error{
+		need(d["version"] == descriptorVersion, "descriptor version %v is not %q", d["version"], descriptorVersion),
+		need(networkIDPattern.MatchString(id) && len(id) <= 253, "networkId %q is not a lowercase DNS domain", id),
+		need(nonEmpty(d["name"]), "name is missing"),
+		need(operator != nil && strings.TrimSpace(opName) != "", "operator.name is missing"),
+		need(isPositiveInt(d["revision"]), "revision %v is not a positive integer", d["revision"]),
+		need(d["status"] == "Active" || d["status"] == "Suspended" || d["status"] == "Retired",
+			"status %v is not one of Active, Suspended, Retired", d["status"]),
+		issuedErr,
+		need(issuedErr != nil || issued.Sub(now) <= maxClockSkew, "issuedAt %v is in the future", d["issuedAt"]),
+		need(isProfile(d["operatingProfile"]), "operatingProfile is not a non-empty list of versions"),
+		need(isHTTPSURL(packs) && hostOf(packs) == id, "schemaPacks is not an https URL on the network's own domain"),
+		need(isHTTPSURL(discovery), "services.discovery is not an https URL"),
+	}
+	if ttl, ok := d["projectionTtl"]; ok {
+		checks = append(checks, need(isNonNegativeInt(ttl), "projectionTtl %v is not a non-negative integer", ttl))
+	}
+	if g, ok := d["ageGatedDomains"]; ok {
+		checks = append(checks, need(isStringList(g), "ageGatedDomains is not a list of <network>/<domain> strings"))
+	}
+	return firstError(checks)
+}
+
+func firstError(errs []error) error {
+	for _, e := range errs {
+		if e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+func parseUTC(v any) (time.Time, error) {
+	s, _ := v.(string)
+	if !utcPattern.MatchString(s) {
+		return time.Time{}, fmt.Errorf("timestamp %q is not a UTC timestamp like 2026-09-17T10:00:00Z", s)
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("timestamp %q is not a real date", s)
+	}
+	return t, nil
+}
+
+func formatUTC(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05Z") }
+
+func nonEmpty(v any) bool { s, ok := v.(string); return ok && strings.TrimSpace(s) != "" }
+
+func isHTTPSURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && u.Scheme == "https" && u.Hostname() != ""
+}
+
+func hostOf(s string) string {
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+func intOf(v any) int64 {
+	switch n := v.(type) {
+	case json.Number:
+		i, _ := n.Int64()
+		return i
+	case float64:
+		return int64(n)
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	}
+	return 0
+}
+
+func isInt(v any) bool {
+	switch n := v.(type) {
+	case json.Number:
+		_, err := n.Int64()
+		return err == nil
+	case float64:
+		return n == float64(int64(n))
+	case int, int64:
+		return true
+	}
+	return false
+}
+
+func isPositiveInt(v any) bool {
+	return isInt(v) && intOf(v) >= 1 && intOf(v) <= maxSafeInteger
+}
+
+func isNonNegativeInt(v any) bool { return isInt(v) && intOf(v) >= 0 }
+
+func isProfile(v any) bool { return isStringList(v) && len(v.([]any)) > 0 }
+
+func isStringList(v any) bool {
+	list, ok := v.([]any)
+	if !ok {
+		return false
+	}
+	for _, x := range list {
+		if !nonEmpty(x) {
+			return false
+		}
+	}
+	return true
+}
+
+func stringsOf(v any) []string {
+	switch t := v.(type) {
+	case []string:
+		return t
+	case []any:
+		out := make([]string, 0, len(t))
+		for _, x := range t {
+			if s, ok := x.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}

@@ -1,0 +1,57 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "HandshakeRequest",
+  "type": "object",
+  "required": ["HandshakeRequest"],
+  "properties": { "HandshakeRequest": { "$ref": "#/definitions/HandshakeRequest" } },
+
+  "definitions": {
+
+    "HandshakeRequest": {
+      "description": "One request between two exchanges for the packs the taker wants from the giver. outgoing: this exchange asked. incoming: another exchange asked this one, and it waits for an Operator to approve or reject it. additionalProperties stays true: a PUT re-validates the merged document with the registry's own os* fields.",
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["requestId", "peer", "direction", "state", "schemaPacks", "issuedAt", "expiresAt", "document"],
+      "properties": {
+        "requestId": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+        "peer": { "$ref": "#/definitions/ParticipantId" },
+        "direction": { "type": "string", "enum": ["incoming", "outgoing"] },
+        "state": { "type": "string", "enum": ["pending", "granted", "denied", "expired"] },
+        "schemaPacks": { "description": "Packs asked for.", "type": "array", "items": { "type": "string", "maxLength": 2000 } },
+        "grantedPacks": { "description": "Packs granted; empty until granted.", "type": "array", "items": { "type": "string", "maxLength": 2000 } },
+        "mappings": {
+          "description": "outgoing only: the mappings to apply when the request is granted.",
+          "type": "array",
+          "items": { "$ref": "#/definitions/SchemaMapping" }
+        },
+        "issuedAt": { "type": "string" },
+        "expiresAt": { "type": "string" },
+        "document": { "description": "The signed request, as JSON text: sent (outgoing) or received (incoming).", "type": "string" },
+        "answer": { "description": "incoming only: the signed answer sent, as JSON text.", "type": "string" },
+        "deliveredAt": { "type": "string" },
+        "deliveryError": { "type": "string" }
+      }
+    },
+
+    "SchemaMapping": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["schemaPack", "mapTo"],
+      "properties": {
+        "schemaPack": { "type": "string", "maxLength": 2000 },
+        "mapTo": { "type": "string", "maxLength": 2000 },
+        "mapping": { "type": "string", "maxLength": 2000 },
+        "osid": {}, "osCreatedAt": {}, "osUpdatedAt": {}, "osCreatedBy": {}, "osUpdatedBy": {}
+      }
+    },
+
+    "ParticipantId": { "type": "string", "maxLength": 253, "pattern": "^[a-z0-9][a-z0-9._:-]{2,252}$" }
+  },
+
+  "_osConfig": {
+    "uniqueIndexFields": ["requestId"],
+    "indexFields":       ["peer", "direction", "state"],
+    "roles":             ["registryOperator"],
+    "systemFields":      ["osCreatedAt", "osUpdatedAt", "osCreatedBy", "osUpdatedBy"]
+  }
+}

@@ -1,0 +1,270 @@
+package handshake
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/beckn-one/beckn-onix/core/module/handler"
+	"github.com/beckn-one/beckn-onix/pkg/plugin"
+	"github.com/beckn-one/beckn-onix/pkg/plugin/definition"
+)
+
+// Handler types for module config.
+const (
+	HandlerTypeOperator  handler.Type = "operatorApi"
+	HandlerTypeHandshake handler.Type = "handshake"
+)
+
+const maxBodyBytes = 1 << 20
+
+// NewOperatorHandler serves the Operator APIs under the module's path
+// (/exchange/v1/operator/), behind the Operator token check.
+func NewOperatorHandler(ctx context.Context, mgr handler.PluginManager, cfg *handler.Config, _ string) (http.Handler, error) {
+	svc, err := newService(ctx, mgr, cfg)
+	if err != nil {
+		return nil, err
+	}
+	auth, err := newOperatorAuth(cfg.Settings)
+	if err != nil {
+		return nil, err
+	}
+	return auth.Middleware(OperatorRoutes(svc, cfg.BasePath)), nil
+}
+
+// NewHandshakeHandler serves the messages other exchanges send under the
+// module's path (/exchange/v1/handshake/). Each is checked by its signature.
+func NewHandshakeHandler(ctx context.Context, mgr handler.PluginManager, cfg *handler.Config, _ string) (http.Handler, error) {
+	svc, err := newService(ctx, mgr, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return HandshakeRoutes(svc, cfg.BasePath), nil
+}
+
+// OperatorRoutes are the Operator APIs, mounted at base.
+func OperatorRoutes(svc *Service, base string) http.Handler {
+	base = strings.TrimRight(base, "/")
+	mux := http.NewServeMux()
+	route := func(pattern string, h func(w http.ResponseWriter, r *http.Request) (any, int, error)) {
+		method, path, _ := strings.Cut(pattern, " ")
+		mux.HandleFunc(method+" "+base+path, func(w http.ResponseWriter, r *http.Request) {
+			body, status, err := h(w, r)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, status, body)
+		})
+	}
+	ok := func(v any, err error) (any, int, error) { return v, http.StatusOK, err }
+
+	route("GET /exchanges", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		return ok(svc.Exchanges(r.Context()))
+	})
+	route("GET /exchanges/{id}", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		return ok(svc.Exchange(r.Context(), r.PathValue("id")))
+	})
+	route("POST /exchanges/preview", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		var in struct {
+			Domain string `json:"domain"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			return nil, 0, err
+		}
+		return ok(svc.Preview(r.Context(), strings.TrimSpace(in.Domain)))
+	})
+	route("POST /exchanges", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		var in struct {
+			Domain      string    `json:"domain"`
+			SchemaPacks []string  `json:"schemaPacks"`
+			Mappings    []Mapping `json:"mappings"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			return nil, 0, err
+		}
+		v, err := svc.Connect(r.Context(), Actor(r.Context()), strings.TrimSpace(in.Domain), in.SchemaPacks, in.Mappings)
+		return v, http.StatusCreated, err
+	})
+	route("POST /exchanges/{id}/suspend", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		n, err := svc.Suspend(r.Context(), Actor(r.Context()), r.PathValue("id"))
+		return map[string]any{"status": statusSuspended, "deleted": n}, http.StatusOK, err
+	})
+	route("POST /exchanges/{id}/resume", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		err := svc.Resume(r.Context(), Actor(r.Context()), r.PathValue("id"))
+		return map[string]any{"status": statusActive}, http.StatusOK, err
+	})
+	route("PUT /exchanges/{id}/mappings", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		var in struct {
+			Mappings []Mapping `json:"mappings"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			return nil, 0, err
+		}
+		return ok(svc.SetMappings(r.Context(), Actor(r.Context()), r.PathValue("id"), in.Mappings))
+	})
+	route("DELETE /exchanges/{id}", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		n, err := svc.Remove(r.Context(), Actor(r.Context()), r.PathValue("id"))
+		return map[string]any{"status": statusAbsent, "deleted": n}, http.StatusOK, err
+	})
+	route("GET /requests", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		q := r.URL.Query()
+		direction, state := q.Get("direction"), q.Get("state")
+		if direction != "" && direction != incoming && direction != outgoing {
+			return nil, 0, badRequest(errors.New("direction is incoming or outgoing"))
+		}
+		return ok(svc.Requests(r.Context(), direction, state))
+	})
+	route("POST /requests/{requestId}/approve", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		var in struct {
+			SchemaPacks []string `json:"schemaPacks"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			return nil, 0, err
+		}
+		return ok(svc.Approve(r.Context(), Actor(r.Context()), r.PathValue("requestId"), in.SchemaPacks))
+	})
+	route("POST /requests/{requestId}/reject", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		return ok(svc.Reject(r.Context(), Actor(r.Context()), r.PathValue("requestId")))
+	})
+	route("POST /requests/{requestId}/resend", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		return ok(svc.Resend(r.Context(), Actor(r.Context()), r.PathValue("requestId")))
+	})
+	route("GET /events", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		return ok(svc.Events(r.Context(), r.URL.Query().Get("exchangeId")))
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, notFound("no such operator API: %s %s", r.Method, r.URL.Path))
+	})
+	return mux
+}
+
+// HandshakeRoutes receive the messages other exchanges send, mounted at base.
+func HandshakeRoutes(svc *Service, base string) http.Handler {
+	base = strings.TrimRight(base, "/")
+	mux := http.NewServeMux()
+	receive := func(path string, fn func(context.Context, []byte) error) {
+		mux.HandleFunc("POST "+base+path, func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+			if err != nil || len(body) > maxBodyBytes {
+				writeError(w, badRequest(errors.New("body unreadable or too large")))
+				return
+			}
+			if err := fn(r.Context(), body); err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
+		})
+	}
+	receive("/request", svc.ReceiveRequest)
+	receive("/accepted", svc.ReceiveAccepted)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, notFound("not found"))
+	})
+	return mux
+}
+
+// newService builds a Service from module config. Settings:
+//
+//	signalsApiUrl, signalsSearchUrl, signalsSearchApiKeyEnv, descriptorPath, requestTtl
+//
+// subscriberId is this exchange's id and registryUrl its registry. The
+// keyManager plugin (with the registry plugin it needs) signs messages.
+func newService(ctx context.Context, mgr handler.PluginManager, cfg *handler.Config) (*Service, error) {
+	s := cfg.Settings
+	if cfg.SubscriberID == "" || cfg.RegistryURL == "" {
+		return nil, errors.New("handshake: subscriberId and registryUrl are required")
+	}
+	for _, k := range []string{"signalsApiUrl", "signalsSearchUrl"} {
+		if s[k] == "" {
+			return nil, fmt.Errorf("handshake: settings.%s is required", k)
+		}
+	}
+	ttl := 7 * 24 * time.Hour
+	if v := s["requestTtl"]; v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return nil, fmt.Errorf("handshake: settings.requestTtl %q is not a positive duration", v)
+		}
+		ttl = d
+	}
+	keys, err := loadKeys(ctx, mgr, &cfg.Plugins)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	return &Service{
+		ExchangeID: cfg.SubscriberID,
+		Registry:   &Registry{URL: cfg.RegistryURL},
+		Fetcher:    &Fetcher{Client: client, DescriptorPath: s["descriptorPath"]},
+		Signals: &Signals{
+			APIURL: s["signalsApiUrl"], SearchURL: s["signalsSearchUrl"],
+			SearchAPIKey: os.Getenv(s["signalsSearchApiKeyEnv"]),
+		},
+		Keys:       keys,
+		Sender:     client,
+		RequestTTL: ttl,
+	}, nil
+}
+
+func loadKeys(ctx context.Context, mgr handler.PluginManager, p *handler.PluginCfg) (Keys, error) {
+	if p.KeyManager == nil || p.Registry == nil {
+		return nil, errors.New("handshake: the keyManager and registry plugins are required")
+	}
+	cache, err := handler.LoadPlugin(ctx, "Cache", p.Cache, mgr.Cache)
+	if err != nil {
+		return nil, err
+	}
+	registry, err := handler.LoadPlugin(ctx, "Registry", p.Registry, func(ctx context.Context, c *plugin.Config) (definition.RegistryLookup, error) {
+		return mgr.Registry(ctx, cache, c)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return handler.LoadKeyManager(ctx, mgr, registry, p.KeyManager)
+}
+
+// newOperatorAuth reads settings issuer, jwksUrl, clientId and role (default exchange_operator).
+func newOperatorAuth(s map[string]string) (*OperatorAuth, error) {
+	for _, k := range []string{"issuer", "jwksUrl", "clientId"} {
+		if s[k] == "" {
+			return nil, fmt.Errorf("operatorApi: settings.%s is required", k)
+		}
+	}
+	role := s["role"]
+	if role == "" {
+		role = "exchange_operator"
+	}
+	return &OperatorAuth{Issuer: s["issuer"], JWKSURL: s["jwksUrl"], ClientID: s["clientId"], Role: role}, nil
+}
+
+func readJSON(r *http.Request, dst any) error {
+	dec := json.NewDecoder(io.LimitReader(r.Body, maxBodyBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
+		return badRequest(fmt.Errorf("body is not the expected JSON: %w", err))
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, err error) {
+	var e *Error
+	if !errors.As(err, &e) {
+		e = &Error{Status: http.StatusInternalServerError, Code: "INTERNAL", Message: err.Error()}
+	}
+	writeJSON(w, e.Status, map[string]string{"error": e.Code, "message": e.Message})
+}

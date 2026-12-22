@@ -188,3 +188,5 @@ test_request.json
 config/network.yaml
 config/*-secrets.yaml
 .playwright-mcp/
+pkg/exchange/console/dist/*
+!pkg/exchange/console/dist/.gitkeep

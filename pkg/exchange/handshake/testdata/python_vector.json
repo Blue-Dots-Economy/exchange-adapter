@@ -1,0 +1,44 @@
+{
+ "seed": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+ "kid": "1-0b3e7a52-6c1d-4f0e-9a8b-2d4c6e8f0a1b",
+ "descriptor": {
+  "version": "1.0",
+  "networkId": "peer.example",
+  "name": "Peer éxchange 😀",
+  "operator": {
+   "name": "Op"
+  },
+  "revision": 3,
+  "status": "Active",
+  "issuedAt": "2026-12-01T10:00:00Z",
+  "operatingProfile": [
+   "BlueDots/v0.1"
+  ],
+  "schemaPacks": "https://peer.example/.well-known/schema-packs.json",
+  "services": {
+   "discovery": "https://peer.example/discover"
+  },
+  "projectionTtl": 3600,
+  "ageGatedDomains": [
+   "bluedots/jobs"
+  ],
+  "€": "unicode key",
+  "\r": "cr",
+  "signature": {
+   "keyId": "1-0b3e7a52-6c1d-4f0e-9a8b-2d4c6e8f0a1b",
+   "algorithm": "Ed25519",
+   "value": "_qu7lJphOX7BPbpR64XSijzJ1FhorNN2iyX2P9_wIQmRR0mnvnezFi--6fwuK-YuqlbnGg_zNnsQZQfie-GhAA"
+  }
+ },
+ "jwks": {
+  "keys": [
+   {
+    "kty": "OKP",
+    "crv": "Ed25519",
+    "kid": "1-0b3e7a52-6c1d-4f0e-9a8b-2d4c6e8f0a1b",
+    "x": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+   }
+  ]
+ },
+ "canonical": "{\"\\r\":\"cr\",\"ageGatedDomains\":[\"bluedots/jobs\"],\"issuedAt\":\"2026-12-01T10:00:00Z\",\"name\":\"Peer éxchange 😀\",\"networkId\":\"peer.example\",\"operatingProfile\":[\"BlueDots/v0.1\"],\"operator\":{\"name\":\"Op\"},\"projectionTtl\":3600,\"revision\":3,\"schemaPacks\":\"https://peer.example/.well-known/schema-packs.json\",\"services\":{\"discovery\":\"https://peer.example/discover\"},\"status\":\"Active\",\"version\":\"1.0\",\"€\":\"unicode key\"}"
+}
