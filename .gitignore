@@ -188,5 +188,8 @@ test_request.json
 config/network.yaml
 config/*-secrets.yaml
 .playwright-mcp/
+# The console build output, embedded by pkg/exchange/console; only the
+# placeholder is kept, so the package builds before the console is built.
+!pkg/exchange/console/dist/
 pkg/exchange/console/dist/*
 !pkg/exchange/console/dist/.gitkeep
