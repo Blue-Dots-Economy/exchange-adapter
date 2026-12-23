@@ -71,9 +71,10 @@ Documents each exchange publishes, with samples, and what `admit` stores:
 [HANDSHAKE-DOCUMENTS.md](HANDSHAKE-DOCUMENTS.md).
 
 Connecting to another exchange, approving its requests, and suspending,
-resuming or removing an agreement go through the Exchange console or the
-Operator APIs: [OPERATOR-CONSOLE.md](OPERATOR-CONSOLE.md). The other exchange's
-Operator approves a request before any data flows, and every change is recorded
+resuming or removing an agreement go through the **Exchange** pages of the
+aggregator-dpg console, which call the Adapter's Operator APIs:
+[OPERATOR-CONSOLE.md](OPERATOR-CONSOLE.md). The other exchange's network admin
+approves a request before any data flows, and every change is recorded
 as a `HandshakeEvent` in the registry.
 
 `handshake.py` keeps what an exchange does for itself: its own registry entry
@@ -94,7 +95,7 @@ docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
 | `publish` | Signs and writes our documents: `/.well-known/exchange`, `jwks.json`, `schema-packs.json`, and each item schema under `/schemas/`. Re-run after any change to our entry or to signals' item schemas. |
 | `verify --network-id <id>` | Fetches a peer's documents and checks their signature. Changes nothing. |
 | `purge --network-id <id>` | Deletes the records copied from a peer again, after a suspend or remove whose purge failed |
-| `admit`, `suspend`, `remove`, `list`, `refresh` | Release 1 commands, kept for recovery. Use the console instead; do not mix both on one peer. `suspend` here withdraws one direction and leaves the peer `inactive`, which the console cannot resume |
+| `admit`, `suspend`, `remove`, `list`, `refresh` | Release 1 commands, kept for recovery. Use the aggregator console instead; do not mix both on one peer. `suspend` here withdraws one direction and leaves the peer `inactive`, which the console cannot resume |
 
 Connect A and B:
 
@@ -102,12 +103,12 @@ Connect A and B:
 |---|---|
 | 1 | `register` on A and on B |
 | 2 | `publish` on A and on B |
-| 3 | A's console: **Connect** to `exchange-b.local`, pick B's packs and mappings, **Send request** |
-| 4 | B's console: **Requests**, **Approve** |
+| 3 | A's aggregator console, **Exchange** → **Connect**: `exchange-b.local`, B's packs and mappings, **Send request** |
+| 4 | B's aggregator console, **Exchange** → **Requests**: **Approve** |
 | 5 | For B to copy from A: the same with the roles swapped |
 
-`deploy/exchange/test/run.sh` runs these steps through the APIs. It needs an
-Operator token per exchange (see its header).
+`deploy/exchange/test/run.sh` runs these steps through the APIs. It needs a
+client-credentials token per exchange from a client the Adapter allows (see its header).
 
 ### Schemas and mappings
 

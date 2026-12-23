@@ -1,30 +1,36 @@
-# Exchange console: Operator guide
+# Exchange in the aggregator console: Operator guide
 
-The Exchange console connects this exchange to another one, answers requests
-from other exchanges, and suspends, resumes or removes an agreement. The
-Adapter serves it; every action goes through the Operator APIs at
-`/exchange/v1/operator/*`, and every change is recorded.
+The network admin connects this exchange to another one, answers requests from
+other exchanges, and suspends, resumes or removes an agreement on the
+**Exchange** pages of the aggregator-dpg console. The aggregator API calls the
+Exchange Adapter's Operator APIs (`/exchange/v1/operator/*`); every change is
+recorded with the person who made it.
 
 ## Highlights
 
 | Item | Detail |
 |---|---|
-| Where | `/exchange/console/` on the Adapter's internal port. Not on the front door |
-| Who | Users with realm role `exchange_operator` in this instance's Keycloak |
-| Who approves | The exchange that shares its data. A request waits until its Operator approves |
+| Where | aggregator console, menu **Exchange** (`/console/exchange`) |
+| Who | Users with capability `exchange.operate`. The built-in network admin role has it. With access control off, only the network admin |
+| Shown when | The aggregator API has `EXCHANGE_ADAPTER_URL` set |
+| Who approves | The exchange that shares its data. A request waits until its network admin approves |
+| Adapter access | The aggregator API's Keycloak client-credentials token (client `aggregator-dpg`), and header `x-exchange-actor` with the person's email |
 | Scripts still used | `register` and `publish` (this exchange's own entry and documents) |
-| History | Every action and every message from another exchange, as a `HandshakeEvent` |
 
 ```mermaid
 sequenceDiagram
-  actor OpA as Operator A (copies)
+  actor NA as Network admin A
+  participant GA as aggregator A
   participant A as Adapter A
   participant B as Adapter B
-  actor OpB as Operator B (shares)
-  OpA->>A: Connect: B's id, packs, mappings
+  participant GB as aggregator B
+  actor NB as Network admin B
+  NA->>GA: Connect: B's id, packs, mappings
+  GA->>A: Operator API call
   A->>B: request (signed)
   Note over B: waits in Requests
-  OpB->>B: Approve all or some packs
+  NB->>GB: Approve
+  GB->>B: Operator API call
   B->>A: accepted (signed)
   Note over A: B active as a source
 ```
@@ -34,38 +40,25 @@ sequenceDiagram
 | `request` | Signature against the keys the sender publishes; addressed to this exchange; not expired (7 days) |
 | `accepted` | The same, and that it answers a pending request this exchange sent to that sender |
 
-## Sign in
-
-| Instance (local) | Console | Sign-in code email |
-|---|---|---|
-| A | http://localhost:8092/exchange/console/ | http://localhost:8025 |
-| B | http://localhost:8093/exchange/console/ | http://localhost:8026 |
-
-Open the console, enter your email, click **Continue**, and type the 6-digit
-code from the email. A user without `exchange_operator` sees a message asking
-for the role. Use `localhost`, not `127.0.0.1`: Keycloak accepts only the
-registered address.
-
 ## Tasks
 
 ### Connect to another exchange
 
-You ask; the other exchange's Operator approves.
+You ask; the other exchange's network admin approves.
 
-| Step | Console | API |
+| Step | Console (**Exchange** → **Connect**) | aggregator API |
 |---|---|---|
-| 1 | **Connect** → enter the exchange id → **Check** | `POST /exchanges/preview` `{"domain"}` |
-| 2 | Compare **Key fingerprint** with the one the other Operator gives you | - |
-| 3 | Tick the packs to copy | - |
-| 4 | For a pack in a schema this exchange lacks: pick **Our schema** and enter the **Mapping file** (https) | - |
-| 5 | **Send request**. It shows under **Requests → All requests** as `pending` | `POST /exchanges` `{"domain","schemaPacks","mappings"}` |
-| 6 | When the other exchange approves, it shows `active` under **Exchanges** | - |
+| 1 | Enter the **Exchange id** → **Check** | `POST /v1/exchange/exchanges/preview` `{"domain"}` |
+| 2 | Compare **Key fingerprint (SHA-256)** with the one the other network admin gives you | - |
+| 3 | Tick the **Packs to copy** | - |
+| 4 | For a pack in a schema this exchange lacks: under **Where each pack goes**, pick **Our schema** and enter the **Mapping file** (https) | - |
+| 5 | **Send request**. **Requests** lists it as Sent, Pending | `POST /v1/exchange/exchanges` `{"domain","schemaPacks","mappings"}` |
+| 6 | When the other exchange approves, **Exchange** shows it Active | - |
 
-A pack with no matching schema and no mapping is refused at step 5 with `name a
-mapping target`. One request per exchange can be pending at a time.
+A pack with no matching schema and no mapping is refused at step 5 with `… name
+a mapping target`. One request per exchange can be pending at a time.
 
-The other Operator reads their own fingerprint from their published keys
-(replace the host with their front door):
+The other network admin reads their own fingerprint from their published keys:
 
 ```sh
 curl -sk https://<their exchange id>/.well-known/jwks.json | python3 -c 'import json,sys,base64,hashlib; x=json.load(sys.stdin)["keys"][0]["x"]; print(hashlib.sha256(base64.urlsafe_b64decode(x+"="*(-len(x)%4))).hexdigest())'
@@ -73,92 +66,81 @@ curl -sk https://<their exchange id>/.well-known/jwks.json | python3 -c 'import 
 
 ### Approve or reject a request
 
-| Step | Console | API |
+| Step | Console (**Exchange** → **Requests**) | aggregator API |
 |---|---|---|
-| 1 | **Requests → Waiting for your approval** | `GET /requests?direction=incoming&state=pending` |
+| 1 | **Waiting for your approval** shows who asks and for which packs | `GET /v1/exchange/requests` |
 | 2 | Untick any pack you do not share | - |
-| 3 | **Approve**, or **Reject** and confirm | `POST /requests/{requestId}/approve` `{"schemaPacks"}` or `/reject` |
+| 3 | **Approve** (or **Approve n of m**), or **Reject** and confirm | `POST /v1/exchange/requests/{requestId}/approve` `{"schemaPacks"}`, or `/reject` |
 
-Approve admits the other exchange to read the approved packs, and sends it the
-answer.
+Approve lets the other exchange read the approved packs and sends it the answer.
 
 ### Suspend, resume, remove
 
-| Action | Console (**Exchanges → Open**) | API | Effect |
+| Action | Console (**Exchange** → **Open**) | aggregator API | Effect |
 |---|---|---|---|
-| Suspend | **Suspend**, confirm | `POST /exchanges/{id}/suspend` | All traffic with it stops; records copied from it are deleted. The agreement is kept |
-| Resume | **Resume** | `POST /exchanges/{id}/resume` | Traffic resumes; records are copied again at the next sync |
-| Remove | **Remove**, confirm | `DELETE /exchanges/{id}` | Agreement and copied records deleted. A new connection needs a new request |
+| Suspend | **Suspend**, confirm | `POST /v1/exchange/exchanges/{id}/suspend` | All traffic with it stops; records copied from it are deleted. The agreement is kept |
+| Resume | **Resume** | `POST /v1/exchange/exchanges/{id}/resume` | Traffic resumes; records are copied again at the next sync |
+| Remove | **Remove**, confirm | `DELETE /v1/exchange/exchanges/{id}` | Agreement and copied records deleted. Connecting again needs a new request |
 
 The other exchange's Adapter stops or resumes once its cached registry lookup
 expires (`cacheTTL`, 60 s by default). The other exchange is not told.
 
 ### Change mappings
 
-**Exchanges → Open → Change mappings**, set **Our schema** and **Mapping file**
-per pack, **Save mappings** (`PUT /exchanges/{id}/mappings` `{"mappings"}`). The
-next sync converts with them.
+**Open** → **Change mappings**, set **Our schema** and **Mapping file** per
+pack, **Save mappings** (`PUT /v1/exchange/exchanges/{id}/mappings`). The next
+sync converts with them.
 
 The Adapter caches a mapping file by its URL for up to 1 hour. To apply an edit
 immediately, publish the edited file under a new name and save that URL.
 
 ### History
 
-**Exchanges → Open → History**, or `GET /events?exchangeId={id}`: time, action,
-who (the Operator, or the other exchange for a message), status before and
-after, and the error of a failed action.
+**Open** → **History**: time, action, who (the person, or `<exchange id>
+(message)` for a message from the other exchange), status before and after, and
+the error of a failed action. API: `GET /v1/exchange/events?exchangeId={id}`.
 
 ## API reference
 
-Base path `/exchange/v1/operator`. Every call needs `Authorization: Bearer
-<token>`, issued to client `exchange-console`, with role `exchange_operator`.
-Errors are `{"error","message"}`.
+### aggregator API (capability `exchange.operate`)
 
 | Method and path | Result |
 |---|---|
-| `GET /exchanges` | Peers: `id`, `name`, `status`, `source`, `requester`, `schemaMappings` |
-| `GET /exchanges/{id}` | One peer, plus `keyFingerprint` and `descriptorRevision` |
-| `POST /exchanges/preview` | The other exchange's verified documents and this exchange's own schemas |
-| `POST /exchanges` | `201`, the outgoing request |
-| `POST /exchanges/{id}/suspend`, `/resume` | `{"status","deleted"}` |
-| `PUT /exchanges/{id}/mappings` | The peer, with the new mappings |
-| `DELETE /exchanges/{id}` | `{"status":"absent","deleted"}` |
-| `GET /requests` | Requests; `direction=incoming\|outgoing`, `state=pending\|granted\|denied\|expired` |
-| `POST /requests/{requestId}/approve`, `/reject`, `/resend` | The request |
-| `GET /events` | History; `exchangeId` to filter |
+| `GET /v1/exchange/exchanges` | Peers: `id`, `name`, `status`, `source`, `requester`, `schemaMappings` |
+| `GET /v1/exchange/exchanges/{id}` | One peer, plus `keyFingerprint` and `descriptorRevision` |
+| `POST /v1/exchange/exchanges/preview` | The other exchange's verified documents and this exchange's own schemas |
+| `POST /v1/exchange/exchanges` | `201`, the outgoing request |
+| `POST /v1/exchange/exchanges/{id}/suspend`, `/resume` | `{status, deleted}` |
+| `PUT /v1/exchange/exchanges/{id}/mappings` | The peer, with the new mappings |
+| `DELETE /v1/exchange/exchanges/{id}` | `{status: "absent", deleted}` |
+| `GET /v1/exchange/requests` | Requests; `direction=incoming\|outgoing`, `state` |
+| `POST /v1/exchange/requests/{requestId}/approve`, `/reject`, `/resend` | The request |
+| `GET /v1/exchange/events` | History; `exchangeId` to filter |
+
+The Adapter's Operator APIs are the same paths under `/exchange/v1/operator`,
+called only by the aggregator API.
+
+| aggregator error | Meaning |
+|---|---|
+| `404 NOT_FOUND` | No `exchange.operate`, or no Adapter configured |
+| `400`, `404`, `409`, `410` `EXCHANGE_*` | The Adapter refused the change; its message is shown |
+| `502 EXCHANGE_PEER_FAILED` | The other exchange's documents could not be fetched or verified |
+| `502 EXCHANGE_ADAPTER_AUTH_FAILED` | The Adapter refused the aggregator API's token |
+| `502 EXCHANGE_ADAPTER_UNAVAILABLE` | The Adapter did not answer in time, or could not be reached |
+
+A change (connect, approve, suspend, remove, …) is not sent again after a
+timeout, because the Adapter may already have applied it. The Adapter finishes a
+change and records it even when the caller has gone. After a timeout, reload the
+page to see the result.
 
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `401 UNAUTHENTICATED` | No token, expired, or not issued to `exchange-console` | Sign in again |
-| `403 FORBIDDEN` | The user lacks `exchange_operator` | Assign the realm role in Keycloak |
-| **Check** shows `PEER_UNVERIFIED` | The other exchange's documents are unreachable or their signature fails | Ask its Operator to run `publish`; check its front door serves `/.well-known/exchange` |
+| No **Exchange** in the menu | The user lacks `exchange.operate`, or `EXCHANGE_ADAPTER_URL` is not set | Assign the capability; set the URL on the aggregator API |
+| `EXCHANGE_ADAPTER_AUTH_FAILED` | The Adapter does not accept the token: wrong `issuer`, `jwksUrl` or `clientIds` in its `operatorApi` settings | Match them to the realm and client the aggregator API uses |
+| **Check** shows the other exchange could not be verified | Its documents are unreachable or their signature fails | Ask its network admin to run `publish`; check its front door serves `/.well-known/exchange` |
 | A request shows a delivery error | The other exchange was unreachable | **Resend** in **Requests** once it is up |
-| A request is `expired` | Not answered within 7 days | Send a new request |
+| A request is Expired | Not answered within 7 days | Send a new request |
 | A mapping change has no effect | The Adapter still holds the old file for that URL | Save the mapping under a new file name |
-| Suspend or remove prints `run the purge again` | signals-search did not delete the copies | Fix the search service, then `exchange-handshake purge --network-id <id>` |
-
-## Local test operator
-
-The realm file `signals-dpg/infra/keycloak/realms/bluedots-realm.json` holds the
-role `exchange_operator` and the client `exchange-console`. Keycloak imports
-the realm only when it is first created. On an existing local realm, add them
-and a test user with the admin API (local admin `admin`/`admin`). On a realm that
-already has the role or the client, those two calls answer `already exists`:
-
-```sh
-K=http://localhost:8080   # stack B: 8180
-T=$(curl -s -d client_id=admin-cli -d username=admin -d password=admin -d grant_type=password \
-  $K/realms/master/protocol/openid-connect/token | python3 -c 'import json,sys;print(json.load(sys.stdin)["access_token"])')
-R=$K/admin/realms/bluedots; H="Authorization: Bearer $T"
-curl -s -X POST -H "$H" -H 'Content-Type: application/json' $R/roles -d '{"name":"exchange_operator"}'
-curl -s -X POST -H "$H" -H 'Content-Type: application/json' $R/clients -d '{"clientId":"exchange-console","publicClient":true,"standardFlowEnabled":true,"redirectUris":["http://localhost:8092/exchange/console/*","http://localhost:8093/exchange/console/*"],"webOrigins":["http://localhost:8092","http://localhost:8093"],"attributes":{"pkce.code.challenge.method":"S256"}}'
-curl -s -X POST -H "$H" -H 'Content-Type: application/json' $R/users -d '{"username":"operator-a","email":"operator-a@exchange.local","emailVerified":true,"enabled":true,"firstName":"Exchange","lastName":"Operator"}'
-U=$(curl -s -H "$H" "$R/users?username=operator-a&exact=true" | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')
-curl -s -X POST -H "$H" -H 'Content-Type: application/json' $R/users/$U/role-mappings/realm -d "[$(curl -s -H "$H" $R/roles/exchange_operator)]"
-```
-
-`deploy/exchange/test/run.sh` calls the APIs with a token per exchange: set
-`OPERATOR_TOKEN_A` and `OPERATOR_TOKEN_B`, or a user with a password and a
-client that allows the password grant (local only; see the script's header).
+| Suspend or remove shows `run the purge again` | signals-search did not delete the copies | Fix the search service, then `exchange-handshake purge --network-id <id>` |
