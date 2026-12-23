@@ -24,6 +24,18 @@ const (
 
 const maxBodyBytes = 1 << 20
 
+// changeTimeout bounds a change once started. A change runs to the end even if
+// the caller disconnects, so the registry, the purge and the HandshakeEvent are
+// never left half done.
+const changeTimeout = 2 * time.Minute
+
+// detached returns r with a context that ignores the caller's cancellation and
+// ends after changeTimeout, and the function that releases it.
+func detached(r *http.Request) (*http.Request, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), changeTimeout)
+	return r.WithContext(ctx), cancel
+}
+
 // NewOperatorHandler serves the Operator APIs under the module's path
 // (/exchange/v1/operator/), behind the Operator token check.
 func NewOperatorHandler(ctx context.Context, mgr handler.PluginManager, cfg *handler.Config, _ string) (http.Handler, error) {
@@ -55,6 +67,11 @@ func OperatorRoutes(svc *Service, base string) http.Handler {
 	route := func(pattern string, h func(w http.ResponseWriter, r *http.Request) (any, int, error)) {
 		method, path, _ := strings.Cut(pattern, " ")
 		mux.HandleFunc(method+" "+base+path, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				var cancel context.CancelFunc
+				r, cancel = detached(r)
+				defer cancel()
+			}
 			body, status, err := h(w, r)
 			if err != nil {
 				writeError(w, err)
@@ -151,6 +168,8 @@ func HandshakeRoutes(svc *Service, base string) http.Handler {
 	mux := http.NewServeMux()
 	receive := func(path string, fn func(context.Context, []byte) error) {
 		mux.HandleFunc("POST "+base+path, func(w http.ResponseWriter, r *http.Request) {
+			r, cancel := detached(r)
+			defer cancel()
 			body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 			if err != nil || len(body) > maxBodyBytes {
 				writeError(w, badRequest(errors.New("body unreadable or too large")))
@@ -231,18 +250,32 @@ func loadKeys(ctx context.Context, mgr handler.PluginManager, p *handler.PluginC
 	return handler.LoadKeyManager(ctx, mgr, registry, p.KeyManager)
 }
 
-// newOperatorAuth reads settings issuer, jwksUrl, clientId and role (default exchange_operator).
+// defaultClientIDs are the clients allowed when settings.clientIds is unset:
+// the aggregator-dpg API's service client (R2.10 D16).
+const defaultClientIDs = "aggregator-dpg"
+
+// newOperatorAuth reads settings issuer, jwksUrl and clientIds (comma-separated,
+// default aggregator-dpg).
 func newOperatorAuth(s map[string]string) (*OperatorAuth, error) {
-	for _, k := range []string{"issuer", "jwksUrl", "clientId"} {
+	for _, k := range []string{"issuer", "jwksUrl"} {
 		if s[k] == "" {
 			return nil, fmt.Errorf("operatorApi: settings.%s is required", k)
 		}
 	}
-	role := s["role"]
-	if role == "" {
-		role = "exchange_operator"
+	list := s["clientIds"]
+	if list == "" {
+		list = defaultClientIDs
 	}
-	return &OperatorAuth{Issuer: s["issuer"], JWKSURL: s["jwksUrl"], ClientID: s["clientId"], Role: role}, nil
+	var ids []string
+	for _, id := range strings.Split(list, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, errors.New("operatorApi: settings.clientIds names no client")
+	}
+	return &OperatorAuth{Issuer: s["issuer"], JWKSURL: s["jwksUrl"], ClientIDs: ids}, nil
 }
 
 func readJSON(r *http.Request, dst any) error {

@@ -8,13 +8,16 @@
 # Run from the repository root. Takes a few minutes: a suspend or remove
 # reaches the receiver once its cached registry lookup expires (cacheTTL).
 #
-# The Operator APIs need a Keycloak token with role exchange_operator, issued
-# to client exchange-console, on each exchange. Either set the tokens:
+# The Operator APIs need a Keycloak client-credentials token from a client the
+# Adapter allows (settings.clientIds; default aggregator-dpg, the client the
+# aggregator API uses). Either set the tokens:
 #   OPERATOR_TOKEN_A, OPERATOR_TOKEN_B
-# or a test user on each realm and a client allowing the password grant
-# (local only; the realm file keeps it off):
-#   OPERATOR_A_USER, OPERATOR_B_USER, OPERATOR_PASSWORD
-#   KEYCLOAK_A_URL (default http://localhost:8080), KEYCLOAK_B_URL (default http://localhost:8180)
+# or the client, whose token is read from the realm each Adapter trusts (the
+# aggregator realm of the local demo, signals-dpg/local-setup/docker-compose.aggregator.yml):
+#   OPERATOR_CLIENT_ID (default aggregator-dpg), OPERATOR_CLIENT_SECRET
+#   OPERATOR_REALM (default aggregator)
+#   KEYCLOAK_A_URL (default http://exchange-a-kc.localhost:8080),
+#   KEYCLOAK_B_URL (default http://exchange-b-kc.localhost:8180)
 #
 #   SIGNALS_DPG_DIR   signals-dpg/local-setup (default: ../../signals-dpg/local-setup)
 #   QUICK=1           only the signature checks, after a handshake already made
@@ -62,21 +65,21 @@ handshake() {
 	fi 2>&1 | grep -vE '^ ?(Container|Network|Volume)|^$|"command"'
 }
 
-# token a|b: an Operator token for that exchange
+# token a|b: a client-credentials token for that exchange's Operator APIs
 token() {
 	if [ "$1" = a ]; then
-		given=${OPERATOR_TOKEN_A:-} kc=${KEYCLOAK_A_URL:-http://localhost:8080} user=${OPERATOR_A_USER:-}
+		given=${OPERATOR_TOKEN_A:-} kc=${KEYCLOAK_A_URL:-http://exchange-a-kc.localhost:8080}
 	else
-		given=${OPERATOR_TOKEN_B:-} kc=${KEYCLOAK_B_URL:-http://localhost:8180} user=${OPERATOR_B_USER:-}
+		given=${OPERATOR_TOKEN_B:-} kc=${KEYCLOAK_B_URL:-http://exchange-b-kc.localhost:8180}
 	fi
 	if [ -n "$given" ]; then
 		printf '%s' "$given"
 		return
 	fi
-	[ -n "$user" ] && [ -n "${OPERATOR_PASSWORD:-}" ] ||
-		fail "set OPERATOR_TOKEN_A/B, or OPERATOR_A_USER, OPERATOR_B_USER and OPERATOR_PASSWORD (see the header)"
-	curl -sf -d client_id=exchange-console -d grant_type=password -d "username=$user" \
-		--data-urlencode "password=$OPERATOR_PASSWORD" "$kc/realms/bluedots/protocol/openid-connect/token" |
+	[ -n "${OPERATOR_CLIENT_SECRET:-}" ] ||
+		fail "set OPERATOR_TOKEN_A/B, or OPERATOR_CLIENT_SECRET (see the header)"
+	curl -sf -d grant_type=client_credentials -d "client_id=${OPERATOR_CLIENT_ID:-aggregator-dpg}" \
+		--data-urlencode "client_secret=$OPERATOR_CLIENT_SECRET" "$kc/realms/${OPERATOR_REALM:-aggregator}/protocol/openid-connect/token" |
 		sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p'
 }
 
@@ -88,12 +91,13 @@ op() {
 	if [ "$1" = a ]; then port=$port_a; else port=$port_b; fi
 	body_file=$(mktemp)
 	auth="Authorization: Bearer $(token "$1")"
+	actor="x-exchange-actor: run.sh"
 	url="http://localhost:$port/exchange/v1/operator$3"
 	if [ $# -ge 4 ]; then
-		curl -s -o "$body_file" -w '%{http_code}' -X "$2" -H "$auth" -H 'Content-Type: application/json' \
+		curl -s -o "$body_file" -w '%{http_code}' -X "$2" -H "$auth" -H "$actor" -H 'Content-Type: application/json' \
 			--data-raw "$4" "$url" >"$status_file"
 	else
-		curl -s -o "$body_file" -w '%{http_code}' -X "$2" -H "$auth" "$url" >"$status_file"
+		curl -s -o "$body_file" -w '%{http_code}' -X "$2" -H "$auth" -H "$actor" "$url" >"$status_file"
 	fi
 	cat "$body_file"
 	rm -f "$body_file"
@@ -247,8 +251,9 @@ check -run TestExpectation EXPECT=ACK WAIT_SECONDS=90
 step "signatures: accepted, tampered, missing, expired, unknown key"
 check
 
-step "every change is recorded"
+step "every change is recorded, with the actor"
 events=$(expect 200 b GET "/events?exchangeId=$a")
+has "$events" '"actor":"run.sh"' "the actor header in B's history"
 for action in request_received reject approve remove; do has "$events" "\"action\":\"$action\"" "B's $action event"; done
 r=$(expect 200 a GET "/events?exchangeId=$b")
 has "$r" '"action":"accepted_received"' "A's accepted_received event"
@@ -311,9 +316,14 @@ if [ "${seekers_on_a:-0}" != 0 ] &&
 	[ -n "$id" ] || fail "A holds no pending request from B"
 	expect 200 a POST "/requests/$id/approve" '{}' >/dev/null
 	since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-	curl -sf -X POST "http://localhost:$port_b/crawl/sync" \
-		-H 'content-type: application/json' -d '{"exchangeId":"'"$a"'"}' >/dev/null ||
-		fail "B's adapter refused /crawl/sync"
+	# 409: a sync is already running (the automatic one starts with the agreement).
+	for _ in $(seq 1 10); do
+		got=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://localhost:$port_b/crawl/sync" \
+			-H 'content-type: application/json' -d '{"exchangeId":"'"$a"'"}')
+		[ "$got" = 409 ] || break
+		sleep 2
+	done
+	[ "$got" = 202 ] || [ "$got" = 409 ] || fail "B's adapter answered /crawl/sync with $got"
 	for _ in $(seq 1 30); do
 		docker logs --since "$since" exchange-b-adapter 2>&1 | grep "exchange synced" | grep -q "seeker" && break
 		sleep 2

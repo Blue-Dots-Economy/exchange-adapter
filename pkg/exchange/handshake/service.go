@@ -888,7 +888,8 @@ func (s *Service) record(ctx context.Context, e event) {
 	if e.err != nil {
 		rec["result"], rec["error"] = "error", truncate(e.err.Error(), 1000)
 	}
-	if err := s.Registry.Create(ctx, entityEvent, rec); err != nil {
+	// Recorded even when the caller has gone: the change it describes is made.
+	if err := s.Registry.Create(context.WithoutCancel(ctx), entityEvent, rec); err != nil {
 		log.Errorf(ctx, err, "handshake: recording %s for %s", e.action, e.exchange)
 	}
 }

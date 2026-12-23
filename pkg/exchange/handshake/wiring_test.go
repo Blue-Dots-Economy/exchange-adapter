@@ -51,7 +51,7 @@ func moduleConfig() *handler.Config {
 		},
 		Settings: map[string]string{
 			"signalsApiUrl": "http://signals", "signalsSearchUrl": "http://search", "requestTtl": "48h",
-			"issuer": testIssuer, "jwksUrl": "http://keycloak/certs", "clientId": "exchange-console",
+			"issuer": testIssuer, "jwksUrl": "http://keycloak/certs",
 		},
 	}
 }
@@ -90,7 +90,7 @@ func TestModuleConfigErrors(t *testing.T) {
 		"bad ttl":        func(c *handler.Config) { c.Settings["requestTtl"] = "soon" },
 		"no key manager": func(c *handler.Config) { c.Plugins.KeyManager = nil },
 		"no issuer":      func(c *handler.Config) { delete(c.Settings, "issuer") },
-		"no client":      func(c *handler.Config) { delete(c.Settings, "clientId") },
+		"no jwks":        func(c *handler.Config) { delete(c.Settings, "jwksUrl") },
 	}
 	for name, mutate := range cases {
 		c := moduleConfig()
@@ -113,8 +113,15 @@ func TestNewServiceSettings(t *testing.T) {
 		t.Fatalf("service: %+v", svc)
 	}
 	auth, err := newOperatorAuth(moduleConfig().Settings)
-	if err != nil || auth.Role != "exchange_operator" {
-		t.Fatalf("default role: %+v %v", auth, err)
+	if err != nil || len(auth.ClientIDs) != 1 || auth.ClientIDs[0] != "aggregator-dpg" {
+		t.Fatalf("default clients: %+v %v", auth, err)
+	}
+	auth, err = newOperatorAuth(map[string]string{"issuer": "i", "jwksUrl": "j", "clientIds": " a , b ,"})
+	if err != nil || len(auth.ClientIDs) != 2 || auth.ClientIDs[1] != "b" {
+		t.Fatalf("client list: %+v %v", auth, err)
+	}
+	if _, err := newOperatorAuth(map[string]string{"issuer": "i", "jwksUrl": "j", "clientIds": " , "}); err == nil {
+		t.Fatal("an empty client list was accepted")
 	}
 }
 

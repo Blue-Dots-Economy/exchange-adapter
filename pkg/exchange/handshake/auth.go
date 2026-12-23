@@ -14,14 +14,21 @@ import (
 	"github.com/beckn-one/beckn-onix/pkg/log"
 )
 
-// OperatorAuth admits a request only with a Keycloak access token that this
-// realm issued, for the console's client, carrying the Operator role.
+// ActorHeader names the person an allowed client acts for, recorded as the
+// HandshakeEvent actor.
+const ActorHeader = "x-exchange-actor"
+
+const maxActorLength = 255
+
+// OperatorAuth admits a request only with a Keycloak client-credentials token
+// that this realm issued to a client on the allowed list, as signals-dpg checks
+// the Adapter's token (R2.1–R2.3 A-3, A-5). The client authorises its own users;
+// the person it acts for comes in ActorHeader.
 type OperatorAuth struct {
-	Issuer   string // iss the token must carry
-	JWKSURL  string // where the realm's keys are read; may differ from Issuer inside a cluster
-	ClientID string // azp the token must carry
-	Role     string // realm role required
-	Now      func() time.Time
+	Issuer    string   // iss the token must carry
+	JWKSURL   string   // where the realm's keys are read; may differ from Issuer inside a cluster
+	ClientIDs []string // clients allowed to call, matched on azp or client_id
+	Now       func() time.Time
 	// Fetch reads the key set; jwk.Fetch unless a test sets it.
 	Fetch func(ctx context.Context, url string) (jwk.Set, error)
 
@@ -76,20 +83,14 @@ func (a *OperatorAuth) Middleware(next http.Handler) http.Handler {
 			writeError(w, fail(http.StatusUnauthorized, "UNAUTHENTICATED", "the token is not valid"))
 			return
 		}
-		var azp string
-		_ = tok.Get("azp", &azp)
-		if azp != a.ClientID {
-			writeError(w, fail(http.StatusUnauthorized, "UNAUTHENTICATED", "the token was not issued to %s", a.ClientID))
+		client := clientOf(tok)
+		if !slices.Contains(a.ClientIDs, client) {
+			writeError(w, fail(http.StatusForbidden, "FORBIDDEN", "client %q may not call the Operator APIs", client))
 			return
 		}
-		if !slices.Contains(realmRoles(tok), a.Role) {
-			writeError(w, fail(http.StatusForbidden, "FORBIDDEN", "the %s role is required", a.Role))
-			return
-		}
-		actor := ""
-		_ = tok.Get("preferred_username", &actor)
-		if actor == "" {
-			actor, _ = tok.Subject()
+		actor := strings.TrimSpace(r.Header.Get(ActorHeader))
+		if actor == "" || len(actor) > maxActorLength || strings.ContainsAny(actor, "\r\n") {
+			actor = client
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), actorKey{}, actor)))
 	})
@@ -121,10 +122,13 @@ func (a *OperatorAuth) parse(ctx context.Context, raw string) (jwt.Token, error)
 	return nil, err
 }
 
-func realmRoles(tok jwt.Token) []string {
-	var access map[string]any
-	if err := tok.Get("realm_access", &access); err != nil {
-		return nil
+// clientOf is the client a token was issued to: azp, or client_id, which
+// Keycloak sets on a client-credentials token.
+func clientOf(tok jwt.Token) string {
+	var client string
+	if err := tok.Get("azp", &client); err == nil && client != "" {
+		return client
 	}
-	return stringsOf(access["roles"])
+	_ = tok.Get("client_id", &client)
+	return client
 }

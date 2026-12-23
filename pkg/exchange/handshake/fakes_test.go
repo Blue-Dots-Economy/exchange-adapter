@@ -171,6 +171,10 @@ type router struct {
 }
 
 func (rt *router) RoundTrip(req *http.Request) (*http.Response, error) {
+	// As a real transport: a cancelled request is not sent.
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
 	rt.mu.Lock()
 	h, ok := rt.hosts[req.URL.Host]
 	down := rt.down[req.URL.Host]

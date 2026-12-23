@@ -42,7 +42,7 @@ func newTokenMaker(t *testing.T) *tokenMaker {
 	set := jwk.NewSet()
 	_ = set.AddKey(pub)
 	return &tokenMaker{key: priv, auth: &OperatorAuth{
-		Issuer: testIssuer, JWKSURL: "http://keycloak/certs", ClientID: "exchange-console", Role: "exchange_operator",
+		Issuer: testIssuer, JWKSURL: "http://keycloak/certs", ClientIDs: []string{"aggregator-dpg"},
 		Fetch: func(context.Context, string) (jwk.Set, error) { return set, nil },
 	}}
 }
@@ -53,9 +53,8 @@ func (m *tokenMaker) token(t *testing.T, mutate func(jwt.Token)) string {
 	_ = tok.Set(jwt.IssuerKey, testIssuer)
 	_ = tok.Set(jwt.SubjectKey, "user-1")
 	_ = tok.Set(jwt.ExpirationKey, time.Now().Add(5*time.Minute))
-	_ = tok.Set("azp", "exchange-console")
-	_ = tok.Set("preferred_username", "operator-a")
-	_ = tok.Set("realm_access", map[string]any{"roles": []string{"exchange_operator", "signals_participant"}})
+	_ = tok.Set("azp", "aggregator-dpg")
+	_ = tok.Set("preferred_username", "service-account-aggregator-dpg")
 	if mutate != nil {
 		mutate(tok)
 	}
@@ -70,40 +69,56 @@ func TestOperatorAuth(t *testing.T) {
 	m := newTokenMaker(t)
 	var seen string
 	h := m.auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { seen = Actor(r.Context()) }))
-	call := func(bearer string) int {
+	call := func(bearer, actor string) int {
 		r := httptest.NewRequest(http.MethodGet, "/exchange/v1/operator/exchanges", nil)
 		if bearer != "" {
 			r.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		if actor != "" {
+			r.Header.Set(ActorHeader, actor)
 		}
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, r)
 		return rec.Code
 	}
+	noAzp := func(tok jwt.Token) {
+		_ = tok.Remove("azp")
+		_ = tok.Set("client_id", "aggregator-dpg")
+	}
 	cases := map[string]struct {
 		bearer string
 		want   int
 	}{
-		"no token":     {"", http.StatusUnauthorized},
-		"garbage":      {"abc.def.ghi", http.StatusUnauthorized},
-		"other issuer": {m.token(t, func(tok jwt.Token) { _ = tok.Set(jwt.IssuerKey, "http://evil/realms/x") }), http.StatusUnauthorized},
-		"expired":      {m.token(t, func(tok jwt.Token) { _ = tok.Set(jwt.ExpirationKey, time.Now().Add(-time.Hour)) }), http.StatusUnauthorized},
-		"other client": {m.token(t, func(tok jwt.Token) { _ = tok.Set("azp", "signals-ui") }), http.StatusUnauthorized},
-		"no role":      {m.token(t, func(tok jwt.Token) { _ = tok.Set("realm_access", map[string]any{"roles": []string{"signals_admin"}}) }), http.StatusForbidden},
-		"operator":     {m.token(t, nil), http.StatusOK},
+		"no token":          {"", http.StatusUnauthorized},
+		"garbage":           {"abc.def.ghi", http.StatusUnauthorized},
+		"other issuer":      {m.token(t, func(tok jwt.Token) { _ = tok.Set(jwt.IssuerKey, "http://evil/realms/x") }), http.StatusUnauthorized},
+		"expired":           {m.token(t, func(tok jwt.Token) { _ = tok.Set(jwt.ExpirationKey, time.Now().Add(-time.Hour)) }), http.StatusUnauthorized},
+		"other client":      {m.token(t, func(tok jwt.Token) { _ = tok.Set("azp", "signals-ui") }), http.StatusForbidden},
+		"user token":        {m.token(t, func(tok jwt.Token) { _ = tok.Set("azp", "aggregator-portal") }), http.StatusForbidden},
+		"allowed client":    {m.token(t, nil), http.StatusOK},
+		"client_id, no azp": {m.token(t, noAzp), http.StatusOK},
 	}
 	for name, c := range cases {
-		seen = ""
-		if got := call(c.bearer); got != c.want {
+		if got := call(c.bearer, ""); got != c.want {
 			t.Errorf("%s: got %d, want %d", name, got, c.want)
-		}
-		if c.want == http.StatusOK && seen != "operator-a" {
-			t.Errorf("%s: actor %q", name, seen)
 		}
 	}
 	// A token signed by another key.
 	other := newTokenMaker(t)
-	if got := call(other.token(t, nil)); got != http.StatusUnauthorized {
+	if got := call(other.token(t, nil), ""); got != http.StatusUnauthorized {
 		t.Errorf("foreign key: got %d", got)
+	}
+	// The actor: the header, else the client.
+	for actor, want := range map[string]string{
+		"admin@a.test":           "admin@a.test",
+		"":                       "aggregator-dpg",
+		"a\r\nb":                 "aggregator-dpg",
+		strings.Repeat("x", 300): "aggregator-dpg",
+	} {
+		seen = ""
+		if got := call(m.token(t, nil), actor); got != http.StatusOK || seen != want {
+			t.Errorf("actor %q: got %d, recorded %q, want %q", actor, got, seen, want)
+		}
 	}
 }
 
@@ -116,6 +131,7 @@ func TestOperatorRoutesEndToEnd(t *testing.T) {
 	call := func(h http.Handler, method, path, body string) (int, map[string]any, []any) {
 		r := httptest.NewRequest(method, "/exchange/v1/operator"+path, strings.NewReader(body))
 		r.Header.Set("Authorization", "Bearer "+tok)
+		r.Header.Set(ActorHeader, "admin@exchange.test")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, r)
 		var obj map[string]any
@@ -159,6 +175,9 @@ func TestOperatorRoutesEndToEnd(t *testing.T) {
 	if code, _, list = call(api, "GET", "/events?exchangeId=b.test", ""); code != 200 || len(list) != 4 {
 		t.Fatalf("events: %d %v", code, list)
 	}
+	if actor := list[0].(map[string]any)["actor"]; actor != "admin@exchange.test" {
+		t.Fatalf("event actor %v, want the x-exchange-actor value", actor)
+	}
 	if code, _, _ = call(api, "DELETE", "/exchanges/b.test", ""); code != 200 {
 		t.Fatalf("remove: %d", code)
 	}
@@ -180,5 +199,26 @@ func TestHandshakeRoutesRefuseGet(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/exchange/v1/handshake/request", nil))
 	if rec.Code == http.StatusAccepted || rec.Code == http.StatusOK {
 		t.Fatalf("GET accepted: %d", rec.Code)
+	}
+}
+
+// A caller that disconnects must not leave a change half made or unrecorded:
+// mutating calls run to the end, and the change is recorded.
+func TestOperatorChangeOutlivesTheCaller(t *testing.T) {
+	w := handshaken(t)
+	m := newTokenMaker(t)
+	api := m.auth.Middleware(OperatorRoutes(w.a.svc, "/exchange/v1/operator/"))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the caller has gone before the Adapter starts
+	r := httptest.NewRequest(http.MethodDelete, "/exchange/v1/operator/exchanges/b.test", nil).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer "+m.token(t, nil))
+	r.Header.Set(ActorHeader, "admin@exchange.test")
+	api.ServeHTTP(httptest.NewRecorder(), r)
+	if w.a.registry.participant("b.test") != nil {
+		t.Fatal("remove did not complete after the caller left")
+	}
+	ev, err := w.a.svc.Events(context.Background(), "b.test")
+	if err != nil || len(ev) == 0 || ev[0].Action != "remove" || ev[0].Actor != "admin@exchange.test" {
+		t.Fatalf("remove not recorded: %+v %v", ev, err)
 	}
 }
