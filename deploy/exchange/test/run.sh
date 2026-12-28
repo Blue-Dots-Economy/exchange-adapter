@@ -19,14 +19,12 @@
 #   KEYCLOAK_A_URL (default http://exchange-a-kc.localhost:8080),
 #   KEYCLOAK_B_URL (default http://exchange-b-kc.localhost:8180)
 #
-#   SIGNALS_DPG_DIR   signals-dpg/local-setup (default: ../../signals-dpg/local-setup)
 #   QUICK=1           only the signature checks, after a handshake already made
 #   EXCHANGE_A_PORT, EXCHANGE_B_PORT   the adapters on the host (default 8092, 8093)
 #   MAP_A             mapping A applies to B's job postings (default the demo's)
 set -eu
 
 repo=$PWD
-setup=${SIGNALS_DPG_DIR:-$repo/../../signals-dpg/local-setup}
 network=bluedots-exchanges
 a=exchange-a.local
 b=exchange-b.local
@@ -51,18 +49,6 @@ step() { printf '\n== %s\n' "$*"; }
 fail() {
 	echo "run.sh: $*" >&2
 	exit 1
-}
-
-# handshake.py for one exchange, in its own stack: handshake a|b <command> [args]
-handshake() {
-	side=$1
-	shift
-	if [ "$side" = a ]; then
-		(cd "$setup" && docker compose -f docker-compose.exchange.yml run --rm --no-deps -T exchange-handshake "$@")
-	else
-		(cd "$setup" && docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
-			-f docker-compose.exchange.yml run --rm --no-deps -T exchange-handshake "$@")
-	fi 2>&1 | grep -vE '^ ?(Container|Network|Volume)|^$|"command"'
 }
 
 # token a|b: a client-credentials token for that exchange's Operator APIs
@@ -183,7 +169,7 @@ served() {
 	fi
 }
 
-adapter_key() { docker exec "exchange-$1-adapter" printenv SIGNALS_SEARCH_API_KEY 2>/dev/null || true; }
+adapter_key() { docker exec "exchange-$1-adapter" printenv EXCHANGE_ADAPTER_CLIENT_SECRET 2>/dev/null || true; }
 keyed() { [ "$(adapter_key "$1")" != not-set ] && [ -n "$(adapter_key "$1")" ]; }
 copies() { sql signals-postgres "SELECT count(*) FROM items WHERE item_network = '$b'"; }
 
@@ -193,11 +179,11 @@ if [ -n "${QUICK:-}" ]; then
 	exit 0
 fi
 
-step "register and publish both exchanges (scripts)"
-handshake a register
-handshake b register
-handshake a publish --projection-ttl 3600
-handshake b publish --projection-ttl 3600
+step "publish both exchanges through the APIs (registers the first time)"
+r=$(expect 200 a POST /self/publish '{"projectionTtl":3600}')
+has "$r" '"published":true' "A not published"
+r=$(expect 200 b POST /self/publish '{"projectionTtl":3600}')
+has "$r" '"published":true' "B not published"
 served exchange-b-edge "${p2#https://"$b"/}"
 
 step "Operator APIs refuse a call without a token"

@@ -31,7 +31,7 @@ plugins:
     id: sunbirdRegistry
     config:
       url: http://exchange-registry:8081/api/v1
-      cacheTTL: 60s
+      cacheTTL: 5s
   keyManager: &keyManager
     id: keymanager
     config:
@@ -48,9 +48,16 @@ plugins:
       signingKeyFrom: keyManager
       federationSink: signalsSearch
       signalsSearchUrl: http://signals-search-api:3100
-      signalsSearchApiKeyEnv: SIGNALS_SEARCH_API_KEY
-      federationRefreshSeconds: "900"
+      federationRefreshSeconds: "5"
+      catalogIntervalSeconds: "5"
       federationPageSize: "100"
+      # The Adapter's token for signals-search and signals-dpg (R2.1-R2.3): a
+      # Keycloak client-credentials grant for client exchange-adapter, the
+      # secret in the environment variable named. Shared by every step below.
+      <<: &serviceToken
+        tokenUrl: http://keycloak:8080/realms/bluedots/protocol/openid-connect/token
+        clientId: exchange-adapter
+        clientSecretEnv: EXCHANGE_ADAPTER_CLIENT_SECRET
 modules:
   # Accepts signed calls from other exchanges.
   - name: exchangeReceiver
@@ -72,12 +79,23 @@ modules:
             clockSkewToleranceSeconds: "5"
         signer: &signer
           id: signer
-        # Answers a sync discover from this exchange's signals-search (R1.4).
         steps:
+          # Answers a sync discover from this exchange's signals-search (R1.4).
           - id: exchangeSync
             config:
               signalsSearchUrl: http://signals-search-api:3100
-              signalsSearchApiKeyEnv: SIGNALS_SEARCH_API_KEY
+              <<: *serviceToken
+          # Performs a confirm, an action another exchange's user takes on a
+          # record of this one, on signals-dpg (R2.1). redisAddr is where the
+          # lock on (sender, transaction) is taken.
+          - id: exchangeAction
+            config:
+              signalsDpgUrl: http://signals-api:2742
+              redisAddr: redis:6379
+              # This Adapter's own address: where the contact of the acting user
+              # is handed over to be sent to the other exchange (R2.5).
+              adapterUrl: http://127.0.0.1:8081
+              <<: *serviceToken
         middleware:
           - id: reqpreprocessor
             config:
@@ -85,8 +103,13 @@ modules:
               role: bpp
       steps:
         - validateSign
+        # Decrypts message.action (C120); before every step that reads it.
+        - openAction
         - checkCrossNetworkRequester
         - exchangeSync
+        - exchangeAction
+        # Encrypts the answer's message.action to the sender; before signAck.
+        - sealAction
         - signAck
   # Signs and sends a call to another exchange. Internal only.
   - name: exchangeCaller
@@ -114,6 +137,51 @@ modules:
         - addRoute
         - sign
         - validateAckSign
+  # Action entry (R2.2): the web app's perform calls, passed to signals-dpg with
+  # the Adapter's token; an action on a copy of another exchange's record is
+  # confirmed with that exchange. The API host's ingress sends these two paths
+  # here. One module per path.
+  - name: actionEntry
+    path: /api/v1/action/perform
+    handler:
+      type: actionEntry
+      subscriberId: exchange-a.local
+      plugins: &actionEntryPlugins
+        registry: *registry
+        keyManager: *keyManager
+        cache: *cache
+        signValidator: *signValidator
+      settings: &actionEntrySettings
+        signalsDpgUrl: http://signals-api:2742
+        confirmTimeout: 10s
+        # The retry queue (R25-7).
+        redisAddr: redis:6379
+        <<: *serviceToken
+  - name: actionEntryBulk
+    path: /api/v1/action/perform/bulk
+    handler:
+      type: actionEntry
+      subscriberId: exchange-a.local
+      plugins: *actionEntryPlugins
+      settings: *actionEntrySettings
+  # update-status (R2.5): the owner's response on a request from another
+  # exchange, and a user's cancel of a copy; same entry, same settings.
+  - name: actionEntryStatus
+    path: /api/v1/action/update-status
+    handler:
+      type: actionEntry
+      subscriberId: exchange-a.local
+      plugins: *actionEntryPlugins
+      settings: *actionEntrySettings
+  # Internal, loopback only, on no front door: the receiver hands over the
+  # acting user's contact here, to be sent to the other exchange (R2.5).
+  - name: actionEntryInternal
+    path: /exchange/v1/internal/update
+    handler:
+      type: actionEntry
+      subscriberId: exchange-a.local
+      plugins: *actionEntryPlugins
+      settings: *actionEntrySettings
   # Internal: run a sync now (POST /crawl/sync {"exchangeId": "…"}). Not on the
   # front door, so other exchanges cannot reach it.
   - name: crawl
@@ -140,7 +208,16 @@ modules:
         jwksUrl: http://keycloak:8080/realms/aggregator/protocol/openid-connect/certs
         signalsApiUrl: http://signals-api:2742
         signalsSearchUrl: http://signals-search-api:3100
-        signalsSearchApiKeyEnv: SIGNALS_SEARCH_API_KEY
+        # The purge's token (tokenClientId, apart from clientIds: the clients
+        # allowed to call the Operator APIs).
+        tokenUrl: http://keycloak:8080/realms/bluedots/protocol/openid-connect/token
+        tokenClientId: exchange-adapter
+        clientSecretEnv: EXCHANGE_ADAPTER_CLIENT_SECRET
+        # This exchange's own entry and published documents (Publish, D20-D22).
+        publishDir: /srv/pub
+        descriptorPath: /.well-known/exchange
+        name: Exchange A
+        operatingProfile: BlueDots/v0.1
   # Handshake messages from other exchanges, through the front door. Each is
   # checked against the signature of the exchange that sent it.
   - name: handshake
@@ -153,4 +230,7 @@ modules:
       settings:
         signalsApiUrl: http://signals-api:2742
         signalsSearchUrl: http://signals-search-api:3100
-        signalsSearchApiKeyEnv: SIGNALS_SEARCH_API_KEY
+        # The purge's token.
+        tokenUrl: http://keycloak:8080/realms/bluedots/protocol/openid-connect/token
+        tokenClientId: exchange-adapter
+        clientSecretEnv: EXCHANGE_ADAPTER_CLIENT_SECRET

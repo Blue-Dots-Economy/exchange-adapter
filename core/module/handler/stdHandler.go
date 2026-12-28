@@ -185,6 +185,9 @@ func (h *stdHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Request(r.Context(), r, stepCtx.Body)
+	// The audit log records what was received. A step may replace the body with
+	// a decrypted action (openAction, C120); the plaintext is never logged.
+	receivedBody := stepCtx.Body
 
 	var responseBody []byte
 
@@ -194,7 +197,7 @@ func (h *stdHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			span.SetStatus(codes.Error, "status code is invalid")
 		}
 
-		body := stepCtx.Body
+		body := receivedBody
 		telemetry.EmitAuditLogs(r.Context(), body, r.Header, attribute.String("audit.direction", "request"), attribute.Int("http.response.status_code", wrapped.statusCode), attribute.String("http.request.error", errString(err)), attribute.String("sender.id", senderID), attribute.String("receiver.id", receiverID))
 		if len(responseBody) > 0 {
 			telemetry.EmitAuditLogs(r.Context(), responseBody, nil, attribute.String("audit.direction", "response"), attribute.Int("http.response.status_code", wrapped.statusCode), attribute.String("http.request.error", errString(err)), attribute.String("sender.id", senderID), attribute.String("receiver.id", receiverID))
@@ -765,6 +768,10 @@ func (h *stdHandler) initSteps(ctx context.Context, mgr PluginManager, cfg *Conf
 			s, err = newValidateSchemaStep(h.schemaValidator, h.basePath)
 		case "checkCrossNetworkRequester":
 			s, err = newCrossNetworkRequesterStep(h.registry)
+		case "openAction":
+			s, err = newOpenActionStep(h.km)
+		case "sealAction":
+			s, err = newSealActionStep(h.registry)
 		case "addRoute":
 			s, err = newAddRouteStep(h.router, h.basePath)
 		case "checkPolicy":

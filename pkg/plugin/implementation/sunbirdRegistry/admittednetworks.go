@@ -66,6 +66,16 @@ func (c *Client) searchNetworks(ctx context.Context, tracer trace.Tracer, extra 
 // alone. Not AdmittedNetwork: that answers whether we can CALL them, which a
 // half-filled record fails without meaning we may answer it.
 func (c *Client) agreementWith(ctx context.Context, participantID string) (model.Agreement, error) {
+	return c.agreementWithStatus(ctx, participantID, false)
+}
+
+// activeAgreementWith is agreementWith for a record whose status is active: an
+// action is acted on only under an agreement that is in force.
+func (c *Client) activeAgreementWith(ctx context.Context, participantID string) (model.Agreement, error) {
+	return c.agreementWithStatus(ctx, participantID, true)
+}
+
+func (c *Client) agreementWithStatus(ctx context.Context, participantID string, activeOnly bool) (model.Agreement, error) {
 	if strings.TrimSpace(participantID) == "" {
 		return model.Agreement{}, nil
 	}
@@ -77,6 +87,9 @@ func (c *Client) agreementWith(ctx context.Context, participantID string) (model
 		return model.Agreement{}, err
 	}
 	for _, record := range records {
+		if activeOnly && !strings.EqualFold(record.Status, statusActive) {
+			continue
+		}
 		if agreed := record.FederationRole.agreed(); agreed.Agreed() {
 			return agreed, nil
 		}

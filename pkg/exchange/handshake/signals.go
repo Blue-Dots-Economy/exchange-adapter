@@ -20,6 +20,10 @@ var segmentPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 type ItemSchema struct {
 	Network, Domain, ItemType string
 	AgeGated                  bool
+	// Served: signals serves this schema here, so it is advertised. A schema
+	// that is not served is still published, as a mapping target.
+	Served bool
+	Schema map[string]any // the JSON schema, published as attributes.yaml
 }
 
 func (s ItemSchema) scope() [3]string { return [3]string{s.Network, s.Domain, s.ItemType} }
@@ -57,13 +61,23 @@ func packScope(pack string) ([3]string, bool) {
 	return [3]string{segs[0], segs[1], segs[2]}, true
 }
 
+// TokenSource is the Adapter's Keycloak token for signals-search (R2.1-R2.3,
+// A-1): one cached client-credentials token, replaced before it expires.
+type TokenSource interface {
+	Bearer(ctx context.Context) (string, error)
+	// Forget drops the held token, after signals-search rejected it.
+	Forget()
+}
+
 // Signals reads this exchange's item schemas from signals-dpg and deletes
 // copied records in signals-search.
 type Signals struct {
-	APIURL       string
-	SearchURL    string
-	SearchAPIKey string
-	Client       *http.Client
+	APIURL    string
+	SearchURL string
+	// SearchToken authenticates the purge. Nil sends no credential (a stack
+	// whose signals-search is a stub).
+	SearchToken TokenSource
+	Client      *http.Client
 }
 
 func (s *Signals) client() *http.Client {
@@ -125,8 +139,13 @@ func (s *Signals) ItemSchemas(ctx context.Context) ([]ItemSchema, error) {
 		if !segmentPattern.MatchString(n) || !segmentPattern.MatchString(d) || !segmentPattern.MatchString(t) {
 			return nil, fmt.Errorf("signals names an item schema %s/%s/%s that cannot be a URL path", n, d, t)
 		}
+		schema, ok := e["schema"].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("signals item schema %s/%s/%s has no schema", n, d, t)
+		}
 		ag, known := gated[[2]string{n, d}]
-		out = append(out, ItemSchema{Network: n, Domain: d, ItemType: t, AgeGated: ag || !known})
+		out = append(out, ItemSchema{Network: n, Domain: d, ItemType: t, AgeGated: ag || !known,
+			Served: e["served"] != false, Schema: schema})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i].scope(), out[j].scope()
@@ -140,14 +159,7 @@ func (s *Signals) ItemSchemas(ctx context.Context) ([]ItemSchema, error) {
 func (s *Signals) Purge(ctx context.Context, exchangeID string) (int, error) {
 	base := strings.TrimRight(s.SearchURL, "/")
 	where := base + "/v1/exchanges/" + url.PathEscape(exchangeID) + "/records"
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, where, nil)
-	if err != nil {
-		return 0, err
-	}
-	if s.SearchAPIKey != "" {
-		req.Header.Set("x-api-key", s.SearchAPIKey)
-	}
-	resp, err := s.client().Do(req)
+	resp, err := s.purgeRequest(ctx, where)
 	if err != nil {
 		return 0, fmt.Errorf("purge of %s: %w", exchangeID, err)
 	}
@@ -162,4 +174,32 @@ func (s *Signals) Purge(ctx context.Context, exchangeID string) (int, error) {
 		return 0, fmt.Errorf("purge of %s: %s did not answer as signals-search does, so nothing was deleted", exchangeID, base)
 	}
 	return *answer.Deleted, nil
+}
+
+// purgeRequest sends the delete. A 401 means signals-search does not trust the
+// token held (rotated, or revoked): it is dropped and the delete sent once more
+// with a fresh one.
+func (s *Signals) purgeRequest(ctx context.Context, where string) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, where, nil)
+		if err != nil {
+			return nil, err
+		}
+		if s.SearchToken != nil {
+			bearer, err := s.SearchToken.Bearer(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("no token for signals-search: %w", err)
+			}
+			req.Header.Set("Authorization", bearer)
+		}
+		resp, err := s.client().Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusUnauthorized || s.SearchToken == nil || attempt > 0 {
+			return resp, nil
+		}
+		_ = resp.Body.Close()
+		s.SearchToken.Forget()
+	}
 }

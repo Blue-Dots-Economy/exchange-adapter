@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/beckn-one/beckn-onix/pkg/model"
+	"github.com/beckn-one/beckn-onix/pkg/plugin/implementation/exchangeenvelope"
 )
 
 // fakeRegistry is an in-memory Sunbird RC: search by eq on top-level fields,
@@ -130,10 +131,11 @@ func (f *fakeRegistry) participant(id string) Record {
 
 // fakeSignals answers the item schemas and the purge of one exchange.
 type fakeSignals struct {
-	mu      sync.Mutex
-	purged  []string
-	gated   bool
-	schemas []string // item types in network bluedots, domain jobs
+	mu       sync.Mutex
+	purged   []string
+	gated    bool
+	schemas  []string        // item types in network bluedots, domain jobs
+	unserved map[string]bool // item types signals does not serve
 }
 
 func (f *fakeSignals) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -144,7 +146,7 @@ func (f *fakeSignals) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"schema": map[string]any{"domains": []any{map[string]any{"id": "jobs", "guardian_consent_required": f.gated}}}}}
 		for _, t := range f.schemas {
 			body = append(body, map[string]any{"kind": "domain_item_schema", "network": "bluedots", "domain": "jobs",
-				"item_type": t, "schema": map[string]any{}})
+				"item_type": t, "schema": map[string]any{"title": t}, "served": !f.unserved[t]})
 		}
 		_ = json.NewEncoder(w).Encode(body)
 		return
@@ -157,10 +159,10 @@ func (f *fakeSignals) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "unexpected", http.StatusBadRequest)
 }
 
-type fakeKeys struct{ seed, kid string }
+type fakeKeys struct{ seed, kid, pub, encr string }
 
 func (k fakeKeys) Keyset(context.Context, string) (*model.Keyset, error) {
-	return &model.Keyset{SigningPrivate: k.seed, UniqueKeyID: k.kid}, nil
+	return &model.Keyset{SigningPrivate: k.seed, UniqueKeyID: k.kid, SigningPublic: k.pub, EncrPublic: k.encr}, nil
 }
 
 // router sends each request to the handler for its host, without a network.
@@ -203,6 +205,7 @@ type exchange struct {
 	gated    []string
 	packs    []string
 	status   string
+	encr     string // base64 X25519 public key it publishes (C121), "" for none
 }
 
 func (x *exchange) descriptor(t *testing.T) []byte {
@@ -228,8 +231,13 @@ func (x *exchange) handler(t *testing.T) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/exchange", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(x.descriptor(t)) })
 	mux.HandleFunc("GET /.well-known/jwks.json", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{map[string]any{
-			"kty": "OKP", "crv": "Ed25519", "kid": x.kid, "x": base64.RawURLEncoding.EncodeToString(x.pub)}}})
+		keys := []any{map[string]any{
+			"kty": "OKP", "crv": "Ed25519", "kid": x.kid, "x": base64.RawURLEncoding.EncodeToString(x.pub)}}
+		if raw, err := base64.StdEncoding.DecodeString(x.encr); err == nil && len(raw) == 32 {
+			keys = append(keys, map[string]any{"kty": "OKP", "crv": "X25519", "use": "enc",
+				"kid": exchangeenvelope.KeyID(raw), "x": base64.RawURLEncoding.EncodeToString(raw)})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
 	})
 	mux.HandleFunc("GET /.well-known/schema-packs.json", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"schemaPacks": x.packs})
@@ -274,7 +282,7 @@ func newExchange(t *testing.T, rt *router, w *world, id string, n byte) *exchang
 		Registry:   &Registry{URL: "http://registry-" + id, Client: client},
 		Fetcher:    &Fetcher{Client: client, Now: func() time.Time { return w.now }},
 		Signals:    &Signals{APIURL: "http://signals-" + id, SearchURL: "http://search-" + id, Client: client},
-		Keys:       fakeKeys{seed: x.seed, kid: x.kid},
+		Keys:       fakeKeys{seed: x.seed, kid: x.kid, pub: base64.StdEncoding.EncodeToString(x.pub), encr: x.encr},
 		Sender:     client,
 		Now:        w.clock,
 	}

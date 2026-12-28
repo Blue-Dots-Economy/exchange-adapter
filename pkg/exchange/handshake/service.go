@@ -85,6 +85,9 @@ type Service struct {
 	Scheme     string // https, except in tests
 	RequestTTL time.Duration
 	Now        func() time.Time
+	// Publisher is set on the Operator module: this exchange's own entry and
+	// published documents (register and publish).
+	Publisher *Publisher
 }
 
 func (s *Service) now() time.Time {

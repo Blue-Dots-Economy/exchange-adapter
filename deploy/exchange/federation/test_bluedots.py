@@ -273,8 +273,9 @@ class Purge(unittest.TestCase):
     run again on its own after remove or suspend changed the registry."""
 
     def purge_with(self, status, answer):
-        env = {"SIGNALS_SEARCH_URL": "http://search", "SIGNALS_SEARCH_API_KEY": "k"}
+        env = {"SIGNALS_SEARCH_URL": "http://search"}
         with unittest.mock.patch.dict(bluedots.os.environ, env), \
+                unittest.mock.patch.object(bluedots, "adapter_token", return_value="tok"), \
                 unittest.mock.patch.object(bluedots, "_http_json", return_value=(status, answer)) as call:
             bluedots.purge("exchange-b.local")
         return call
@@ -282,6 +283,29 @@ class Purge(unittest.TestCase):
     def test_a_purge_signals_search_answered(self):
         call = self.purge_with(200, {"deleted": 3})
         self.assertEqual(call.call_args.args[:2], ("DELETE", "http://search/v1/exchanges/exchange-b.local/records"))
+
+    def test_a_purge_carries_the_adapter_token_and_no_api_key(self):
+        headers = self.purge_with(200, {"deleted": 0}).call_args.kwargs["headers"]
+        self.assertEqual(headers, {"Authorization": "Bearer tok"})
+
+    def test_the_token_is_a_client_credentials_grant_of_the_adapter_client(self):
+        env = {"KEYCLOAK_TOKEN_URL": "http://kc/token", "EXCHANGE_ADAPTER_CLIENT_SECRET": "s"}
+        answer = unittest.mock.MagicMock()
+        answer.__enter__.return_value.read.return_value = b'{"access_token": "abc"}'
+        with unittest.mock.patch.dict(bluedots.os.environ, env), \
+                unittest.mock.patch.object(bluedots.urllib.request, "urlopen", return_value=answer) as opened:
+            self.assertEqual(bluedots.adapter_token(), "abc")
+        sent = opened.call_args.args[0]
+        self.assertEqual(sent.full_url, "http://kc/token")
+        self.assertEqual(
+            bluedots.urllib.parse.parse_qs(sent.data.decode()),
+            {"grant_type": ["client_credentials"], "client_id": ["exchange-adapter"], "client_secret": ["s"]})
+
+    def test_no_secret_no_purge(self):
+        with unittest.mock.patch.dict(bluedots.os.environ, {"KEYCLOAK_TOKEN_URL": "http://kc/token"}, clear=False):
+            bluedots.os.environ.pop("EXCHANGE_ADAPTER_CLIENT_SECRET", None)
+            with self.assertRaisesRegex(bluedots.h.FederationError, "EXCHANGE_ADAPTER_CLIENT_SECRET is not set"):
+                bluedots.adapter_token()
 
     def test_an_answer_that_is_not_signals_search_fails(self):
         for answer in (None, {}, {"status": "ok"}):

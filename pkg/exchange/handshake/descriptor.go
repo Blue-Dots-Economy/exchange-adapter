@@ -36,6 +36,9 @@ type Peer struct {
 	Descriptor  map[string]any
 	Keys        map[string]ed25519.PublicKey
 	SchemaPacks []string
+	// EncryptionKey is the X25519 public key the peer publishes for the
+	// messages sent to it (C121), nil when it publishes none.
+	EncryptionKey []byte
 }
 
 // NetworkID is the exchange id the descriptor names.
@@ -115,7 +118,11 @@ func (f *Fetcher) Fetch(ctx context.Context, networkID string) (*Peer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Peer{Descriptor: descriptor, Keys: keys, SchemaPacks: packs}, nil
+	enc, err := EncryptionKeyOf(keyset)
+	if err != nil {
+		return nil, err
+	}
+	return &Peer{Descriptor: descriptor, Keys: keys, SchemaPacks: packs, EncryptionKey: enc}, nil
 }
 
 func (f *Fetcher) get(ctx context.Context, networkID, path string) (map[string]any, error) {
@@ -188,6 +195,33 @@ func ValidateKeyset(keyset map[string]any) (map[string]ed25519.PublicKey, error)
 			return nil, fmt.Errorf("key %q is not a 32-byte Ed25519 key", kid)
 		}
 		found[kid] = ed25519.PublicKey(raw)
+	}
+	return found, nil
+}
+
+// EncryptionKeyOf returns the X25519 key a JWKS publishes with use "enc"
+// (C121), or nil when it holds none. Two are refused: which one a sender
+// encrypts to would be a guess.
+func EncryptionKeyOf(keyset map[string]any) ([]byte, error) {
+	entries, _ := keyset["keys"].([]any)
+	var found []byte
+	for _, e := range entries {
+		entry, ok := e.(map[string]any)
+		if !ok || entry["kty"] != "OKP" || entry["crv"] != "X25519" {
+			continue
+		}
+		if entry["use"] != "enc" {
+			return nil, fmt.Errorf("key %v is an X25519 key that is not marked for encryption", entry["kid"])
+		}
+		x, _ := entry["x"].(string)
+		raw, err := unb64url(x)
+		if err != nil || len(raw) != 32 {
+			return nil, fmt.Errorf("key %v is not a 32-byte X25519 key", entry["kid"])
+		}
+		if found != nil {
+			return nil, errors.New("JWKS holds two encryption keys")
+		}
+		found = raw
 	}
 	return found, nil
 }

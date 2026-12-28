@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/beckn-one/beckn-onix/core/module/handler"
+	"github.com/beckn-one/beckn-onix/pkg/exchange/servicetoken"
 	"github.com/beckn-one/beckn-onix/pkg/plugin"
 	"github.com/beckn-one/beckn-onix/pkg/plugin/definition"
 )
@@ -47,6 +47,7 @@ func NewOperatorHandler(ctx context.Context, mgr handler.PluginManager, cfg *han
 	if err != nil {
 		return nil, err
 	}
+	svc.Publisher = newPublisher(cfg.Settings)
 	return auth.Middleware(OperatorRoutes(svc, cfg.BasePath)), nil
 }
 
@@ -153,6 +154,18 @@ func OperatorRoutes(svc *Service, base string) http.Handler {
 	route("POST /requests/{requestId}/resend", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
 		return ok(svc.Resend(r.Context(), Actor(r.Context()), r.PathValue("requestId")))
 	})
+	route("GET /self", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		return ok(svc.Self(r.Context()))
+	})
+	route("POST /self/publish", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		var in struct {
+			ProjectionTTL int64 `json:"projectionTtl"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			return nil, 0, err
+		}
+		return ok(svc.Publish(r.Context(), Actor(r.Context()), in.ProjectionTTL))
+	})
 	route("GET /events", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
 		return ok(svc.Events(r.Context(), r.URL.Query().Get("exchangeId")))
 	})
@@ -192,7 +205,10 @@ func HandshakeRoutes(svc *Service, base string) http.Handler {
 
 // newService builds a Service from module config. Settings:
 //
-//	signalsApiUrl, signalsSearchUrl, signalsSearchApiKeyEnv, descriptorPath, requestTtl
+//	signalsApiUrl, signalsSearchUrl, descriptorPath, requestTtl
+//	tokenUrl, tokenClientId, clientSecretEnv (the Adapter's Keycloak token for
+//	signals-search; all three or none). The client id is named apart from
+//	"clientIds", the clients allowed to call the Operator APIs.
 //
 // subscriberId is this exchange's id and registryUrl its registry. The
 // keyManager plugin (with the registry plugin it needs) signs messages.
@@ -218,6 +234,10 @@ func newService(ctx context.Context, mgr handler.PluginManager, cfg *handler.Con
 	if err != nil {
 		return nil, err
 	}
+	search, err := searchToken(s)
+	if err != nil {
+		return nil, err
+	}
 	client := &http.Client{Timeout: 15 * time.Second}
 	return &Service{
 		ExchangeID: cfg.SubscriberID,
@@ -225,12 +245,38 @@ func newService(ctx context.Context, mgr handler.PluginManager, cfg *handler.Con
 		Fetcher:    &Fetcher{Client: client, DescriptorPath: s["descriptorPath"]},
 		Signals: &Signals{
 			APIURL: s["signalsApiUrl"], SearchURL: s["signalsSearchUrl"],
-			SearchAPIKey: os.Getenv(s["signalsSearchApiKeyEnv"]),
+			SearchToken: search,
 		},
 		Keys:       keys,
 		Sender:     client,
 		RequestTTL: ttl,
 	}, nil
+}
+
+// searchToken reads the token settings. Naming none leaves the purge without a
+// credential (a stub signals-search); naming some but not all is a mistake.
+func searchToken(s map[string]string) (TokenSource, error) {
+	const clientSetting = "tokenClientId"
+	settings := map[string]string{
+		servicetoken.SettingTokenURL:     s[servicetoken.SettingTokenURL],
+		servicetoken.SettingClientID:     s[clientSetting],
+		servicetoken.SettingClientSecret: s[servicetoken.SettingClientSecret],
+	}
+	set := 0
+	for _, v := range settings {
+		if strings.TrimSpace(v) != "" {
+			set++
+		}
+	}
+	if set == 0 {
+		return nil, nil
+	}
+	cfg, err := servicetoken.ConfigFrom(settings)
+	if err != nil {
+		return nil, fmt.Errorf("handshake: %w (settings %s, %s, %s)", err,
+			servicetoken.SettingTokenURL, clientSetting, servicetoken.SettingClientSecret)
+	}
+	return servicetoken.New(cfg), nil
 }
 
 func loadKeys(ctx context.Context, mgr handler.PluginManager, p *handler.PluginCfg) (Keys, error) {
@@ -248,6 +294,25 @@ func loadKeys(ctx context.Context, mgr handler.PluginManager, p *handler.PluginC
 		return nil, err
 	}
 	return handler.LoadKeyManager(ctx, mgr, registry, p.KeyManager)
+}
+
+// newPublisher reads settings publishDir, name, operatorName, operatingProfile
+// (comma-separated), baseUrl and descriptorPath. Without publishDir this
+// Adapter does not publish, and /self answers 404.
+func newPublisher(s map[string]string) *Publisher {
+	if s["publishDir"] == "" {
+		return nil
+	}
+	var profile []string
+	for _, p := range strings.Split(s["operatingProfile"], ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			profile = append(profile, p)
+		}
+	}
+	return &Publisher{
+		Name: s["name"], OperatorName: s["operatorName"], OperatingProfile: profile,
+		BaseURL: s["baseUrl"], Dir: s["publishDir"], DescriptorPath: s["descriptorPath"],
+	}
 }
 
 // defaultClientIDs are the clients allowed when settings.clientIds is unset:

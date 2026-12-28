@@ -5,9 +5,9 @@
 // the sender is known and the schema pack it names is one its agreement covers.
 // The message between exchanges is already a signals-search sync request, so
 // nothing is translated: the step builds signals-search's context from the
-// checked pack, calls /v2/discover with the Adapter's key and message.sync
-// (signals-search answers with this exchange's own shareable records, and
-// refuses a sync to any other key) and returns signals-search's message
+// checked pack, calls /v2/discover with the Adapter's Keycloak token and
+// message.sync (signals-search answers with this exchange's own shareable
+// records, and refuses a sync to any other caller) and returns signals-search's message
 // unchanged for signAck to sign. An answer that is not a sync is never passed on.
 package exchangesync
 
@@ -20,10 +20,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
+	"github.com/beckn-one/beckn-onix/pkg/exchange/servicetoken"
 	"github.com/beckn-one/beckn-onix/pkg/log"
 	"github.com/beckn-one/beckn-onix/pkg/model"
 )
@@ -32,19 +32,27 @@ const (
 	discoverAction   = "discover"
 	answerAction     = "on_discover"
 	discoverPath     = "/v2/discover"
-	apiKeyHeader     = "x-api-key"
 	defaultTimeout   = 10 * time.Second
 	maxResponseBytes = 10 << 20
 )
 
+// TokenSource is the Adapter's Keycloak token (R2.1-R2.3, A-1): one cached
+// client-credentials token, replaced before it expires.
+type TokenSource interface {
+	Bearer(ctx context.Context) (string, error)
+	// Forget drops the held token, after signals-search rejected it.
+	Forget()
+}
+
 // Config is the step's settings, read from the plugin config map.
 type Config struct {
 	SignalsSearchURL string        // base URL of this exchange's signals-search
-	APIKey           string        // the Adapter's signals-search key
+	Token            TokenSource   // the Adapter's token for signals-search
 	Timeout          time.Duration // one call to signals-search
 }
 
-// ConfigFrom reads the plugin config. The key is taken from the environment
+// ConfigFrom reads the plugin config. The token settings are tokenUrl,
+// clientId and clientSecretEnv; the secret is taken from the environment
 // variable the config names, so it never sits in a config file.
 func ConfigFrom(config map[string]string) (Config, error) {
 	cfg := Config{
@@ -57,14 +65,11 @@ func ConfigFrom(config map[string]string) (Config, error) {
 	if parsed, err := url.Parse(cfg.SignalsSearchURL); err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return Config{}, fmt.Errorf("exchangeSync: signalsSearchUrl %q is not an address", cfg.SignalsSearchURL)
 	}
-	env := strings.TrimSpace(config["signalsSearchApiKeyEnv"])
-	if env == "" {
-		return Config{}, errors.New("exchangeSync: config \"signalsSearchApiKeyEnv\" is required")
+	tokenCfg, err := servicetoken.ConfigFrom(config)
+	if err != nil {
+		return Config{}, fmt.Errorf("exchangeSync: %w", err)
 	}
-	cfg.APIKey = strings.TrimSpace(os.Getenv(env))
-	if cfg.APIKey == "" {
-		return Config{}, fmt.Errorf("exchangeSync: environment variable %s is empty", env)
-	}
+	cfg.Token = servicetoken.New(tokenCfg)
 	if raw := strings.TrimSpace(config["timeoutSeconds"]); raw != "" {
 		var seconds int
 		if _, err := fmt.Sscan(raw, &seconds); err != nil || seconds <= 0 {
@@ -176,14 +181,7 @@ func searchBody(messageID string, scope model.ItemScope, pagination json.RawMess
 
 // search calls signals-search and returns its message.
 func (s *Step) search(ctx context.Context, body []byte) (json.RawMessage, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.SignalsSearchURL+discoverPath, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(apiKeyHeader, s.cfg.APIKey)
-
-	res, err := s.client.Do(req)
+	res, err := s.post(ctx, body)
 	if err != nil {
 		return nil, err
 	}
@@ -208,6 +206,33 @@ func (s *Step) search(ctx context.Context, body []byte) (json.RawMessage, error)
 		return nil, err
 	}
 	return answer.Message, nil
+}
+
+// post sends the request with the Adapter's token. A 401 means signals-search
+// does not trust the token held (rotated, or revoked): it is dropped and the
+// call made once more with a fresh one.
+func (s *Step) post(ctx context.Context, body []byte) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		bearer, err := s.cfg.Token.Bearer(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("no token for signals-search: %w", err)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.SignalsSearchURL+discoverPath, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", bearer)
+		res, err := s.client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if res.StatusCode != http.StatusUnauthorized || attempt > 0 {
+			return res, nil
+		}
+		_ = res.Body.Close()
+		s.cfg.Token.Forget()
+	}
 }
 
 // checkSyncAnswer refuses a message that is not a sync answer: a search

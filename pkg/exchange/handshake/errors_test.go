@@ -85,10 +85,16 @@ func TestRegistryErrors(t *testing.T) {
 	}
 }
 
+// staticToken is a token source that holds one value.
+type staticToken string
+
+func (t staticToken) Bearer(context.Context) (string, error) { return "Bearer " + string(t), nil }
+func (t staticToken) Forget()                                {}
+
 func TestSignalsErrors(t *testing.T) {
 	status, body := http.StatusOK, `{}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodDelete && r.Header.Get("x-api-key") != "key" {
+		if r.Method == http.MethodDelete && r.Header.Get("Authorization") != "Bearer tok" {
 			http.Error(w, "no key", http.StatusUnauthorized)
 			return
 		}
@@ -96,7 +102,7 @@ func TestSignalsErrors(t *testing.T) {
 		_, _ = w.Write([]byte(body))
 	}))
 	defer srv.Close()
-	s := &Signals{APIURL: srv.URL, SearchURL: srv.URL, SearchAPIKey: "key"}
+	s := &Signals{APIURL: srv.URL, SearchURL: srv.URL, SearchToken: staticToken("tok")}
 	ctx := context.Background()
 	if _, err := s.Purge(ctx, "b.test"); err == nil || !strings.Contains(err.Error(), "did not answer as signals-search") {
 		t.Errorf("purge answer without deleted: %v", err)
@@ -107,11 +113,11 @@ func TestSignalsErrors(t *testing.T) {
 	if _, err := s.ItemSchemas(ctx); err == nil {
 		t.Error("schemas answer that is not a list accepted")
 	}
-	body = `[{"kind":"domain_item_schema","network":"bad name","domain":"d","item_type":"t"}]`
+	body = `[{"kind":"domain_item_schema","network":"bad name","domain":"d","item_type":"t","schema":{}}]`
 	if _, err := s.ItemSchemas(ctx); err == nil {
 		t.Error("item schema that cannot be a path accepted")
 	}
-	body = `[{"kind":"domain_item_schema","network":"n","domain":"d","item_type":"t_1.0"}]`
+	body = `[{"kind":"domain_item_schema","network":"n","domain":"d","item_type":"t_1.0","schema":{}}]`
 	got, err := s.ItemSchemas(ctx)
 	if err != nil || len(got) != 1 || !got[0].AgeGated {
 		t.Errorf("domain without config should be age-gated: %+v %v", got, err)

@@ -98,17 +98,95 @@ func TestADiscoverFromACallerWeNeverAdmittedIsRefused(t *testing.T) {
 	}
 }
 
-func TestOtherActionsWithNoAgreementAreLeftAlone(t *testing.T) {
+func TestOtherActionsWithNoAgreementAreRefused(t *testing.T) {
 	t.Parallel()
 
-	// A provider or our own deployment: no federation rule applies to them.
+	// An action asks us to do something for the caller (R21-13): a caller we
+	// never agreed to serve gets none, whatever the action.
 	for name, client := range map[string]*Client{
 		"no agreement": answeringWith(t, activeRecord()),
 		"no record":    answeringWith(t),
 	} {
-		if err := client.CheckCrossNetworkRequester(context.Background(), testParticipantID, "select", nil); err != nil {
-			t.Errorf("%s: a select must be left alone: %v", name, err)
+		for _, action := range []string{"select", "confirm"} {
+			err := client.CheckCrossNetworkRequester(context.Background(), testParticipantID, action, nil)
+			var coded *model.CodedErr
+			if !errors.As(err, &coded) || coded.Code != codeUnauthorizedAction {
+				t.Errorf("%s, %s: want %s, got %v", name, action, codeUnauthorizedAction, err)
+			}
 		}
+	}
+}
+
+func TestAnActionUnderASuspendedAgreementIsRefused(t *testing.T) {
+	t.Parallel()
+
+	record := admittedRecord(federationRole{Requester: agreedPacks()})
+	record.Status = "suspended"
+	client := answeringWith(t, record)
+	if err := client.CheckCrossNetworkRequester(context.Background(), testParticipantID, "confirm", nil); err == nil {
+		t.Fatal("an agreement that is not active must not allow an action")
+	}
+	scope, _ := model.ItemScopeOfPack(testActionPack)
+	if err := client.CheckCrossNetworkAction(context.Background(), testParticipantID, scope); err == nil {
+		t.Fatal("an agreement that is not active must not allow an action on its pack")
+	}
+}
+
+// testActionPack is a Blue Dots pack URL, the kind an action names.
+const testActionPack = "https://exchange-b.local/schemas/blue_dot/jobs/job_posting_2.0/attributes.yaml"
+
+func actionClient(t *testing.T, role federationRole) *Client {
+	t.Helper()
+	return answeringWith(t, admittedRecord(role))
+}
+
+func TestAnActionOnAnAgreedPackIsAllowedForARequester(t *testing.T) {
+	t.Parallel()
+
+	client := actionClient(t, federationRole{Requester: &federationDirection{SchemaPacks: []string{
+		"https://exchange-b.local/schemas/blue_dot/jobs/profile_1.0/attributes.yaml", testActionPack,
+	}}})
+	target := model.ItemScope{Network: "blue_dot", Domain: "jobs", ItemType: "job_posting_2.0"}
+	if err := client.CheckCrossNetworkAction(context.Background(), testParticipantID, target); err != nil {
+		t.Fatalf("an agreed requester acting on an agreed pack must pass: %v", err)
+	}
+}
+
+func TestAnActionIsRefusedWhenTheAgreementDoesNotCoverTheTarget(t *testing.T) {
+	t.Parallel()
+
+	requester := federationRole{Requester: &federationDirection{SchemaPacks: []string{testActionPack}}}
+	sourceOnly := federationRole{Source: &federationDirection{SchemaPacks: []string{testActionPack}}}
+	target := model.ItemScope{Network: "blue_dot", Domain: "jobs", ItemType: "job_posting_2.0"}
+
+	for name, c := range map[string]struct {
+		client *Client
+		target model.ItemScope
+	}{
+		"source-only agreement": {actionClient(t, sourceOnly), target},
+		"no agreement":          {answeringWith(t, activeRecord()), target},
+		"no record":             {answeringWith(t), target},
+		"unagreed pack":         {actionClient(t, requester), model.ItemScope{Network: "blue_dot", Domain: "jobs", ItemType: "job_posting_1.0"}},
+		"other domain":          {actionClient(t, requester), model.ItemScope{Network: "blue_dot", Domain: "services", ItemType: "job_posting_2.0"}},
+		"other network":         {actionClient(t, requester), model.ItemScope{Network: "other", Domain: "jobs", ItemType: "job_posting_2.0"}},
+	} {
+		err := c.client.CheckCrossNetworkAction(context.Background(), testParticipantID, c.target)
+		var coded *model.CodedErr
+		if !errors.As(err, &coded) || coded.Code != codeUnauthorizedAction || coded.HTTPStatus() != http.StatusBadRequest {
+			t.Errorf("%s: want a 400 %s, got %v", name, codeUnauthorizedAction, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "job_posting") {
+			t.Errorf("%s: the refusal names a pack: %v", name, err)
+		}
+	}
+}
+
+func TestAnActionNamingNoCallerIsRefused(t *testing.T) {
+	t.Parallel()
+
+	client := actionClient(t, federationRole{Requester: agreedPacks()})
+	if err := client.CheckCrossNetworkAction(context.Background(), "", model.ItemScope{}); err == nil {
+		t.Fatal("an action naming no caller must be refused")
 	}
 }
 

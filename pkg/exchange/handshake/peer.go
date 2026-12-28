@@ -84,6 +84,15 @@ func peerRecord(p *Peer) (string, Record, error) {
 		}},
 		"revision": p.Revision(),
 	}
+	if len(p.EncryptionKey) > 0 {
+		// The key senders encrypt to (R25-11): read back by the registry plugin
+		// as EncrPublicKey. Filed after the signing key, which stays first.
+		rec["keys"] = append(rec["keys"].([]any), Record{
+			"alg": "x25519", "status": "active",
+			"validFrom": p.Descriptor["issuedAt"],
+			"key":       base64.StdEncoding.EncodeToString(p.EncryptionKey),
+		})
+	}
 	if ttl, ok := p.Descriptor["projectionTtl"]; ok {
 		rec["projectionTtl"] = intOf(ttl)
 	}
@@ -113,7 +122,7 @@ func (s *Service) filePeer(ctx context.Context, p *Peer) (Record, error) {
 		created := copyRecord(rec)
 		k := copyRecord(key)
 		k["osid"] = strings.TrimPrefix(kid, "1-")
-		created["keys"] = []any{k}
+		created["keys"] = append([]any{k}, rec["keys"].([]any)[1:]...)
 		if err := s.Registry.Create(ctx, entityParticipant, created); err != nil {
 			return nil, err
 		}
@@ -123,14 +132,13 @@ func (s *Service) filePeer(ctx context.Context, p *Peer) (Record, error) {
 			return nil, fmt.Errorf("revision %d is below the %d we hold; refusing a replay", p.Revision(), heldRev)
 		}
 		heldKeys, _ := held["keys"].([]any)
-		sameKey := len(heldKeys) == 1 && keyOf(heldKeys[0]) == key["key"]
+		heldSigning := signingKeys(heldKeys)
+		sameKey := len(heldSigning) == 1 && keyOf(heldSigning[0]) == key["key"]
 		if p.Revision() == heldRev && !(sameKey && held["baseUrl"] == rec["baseUrl"] &&
 			(rec["projectionTtl"] == nil || intOf(held["projectionTtl"]) == intOf(rec["projectionTtl"]))) {
 			return nil, fmt.Errorf("revision %d is the one we hold, with different contents", p.Revision())
 		}
-		if sameKey {
-			rec["keys"] = held["keys"]
-		}
+		rec["keys"] = mergedKeys(heldKeys, rec["keys"].([]any), sameKey)
 		merged := copyRecord(held)
 		for k, v := range rec {
 			if k == "status" {
@@ -142,7 +150,83 @@ func (s *Service) filePeer(ctx context.Context, p *Peer) (Record, error) {
 			return nil, err
 		}
 	}
-	return s.storedAsWritten(ctx, p.NetworkID(), kid, key["key"].(string))
+	stored, err := s.storedAsWritten(ctx, p.NetworkID(), kid, key["key"].(string))
+	if err != nil {
+		return nil, err
+	}
+	if len(p.EncryptionKey) > 0 {
+		want := base64.StdEncoding.EncodeToString(p.EncryptionKey)
+		if got := activeEncryptionKey(stored); strings.TrimPrefix(got, "base64:") != want {
+			return nil, fmt.Errorf("the registry did not store %s's encryption key", p.NetworkID())
+		}
+	}
+	return stored, nil
+}
+
+// isEncryption reports whether a registry key is an encryption key. The
+// Participant schema carries the purpose in alg: ed25519 signs, x25519 encrypts.
+func isEncryption(v any) bool {
+	a, _ := asRecord(v)["alg"].(string)
+	return strings.EqualFold(a, "x25519")
+}
+
+// signingKeys are the keys of a registry entry that sign.
+func signingKeys(keys []any) []any {
+	var out []any
+	for _, k := range keys {
+		if !isEncryption(k) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// activeEncryptionKey is the active encryption key an entry holds, or "".
+func activeEncryptionKey(entry Record) string {
+	keys, _ := entry["keys"].([]any)
+	for _, k := range keys {
+		if r := asRecord(k); isEncryption(k) && strings.EqualFold(fmt.Sprint(r["status"]), "active") {
+			return keyOf(k)
+		}
+	}
+	return ""
+}
+
+// mergedKeys is the keys an updated entry is filed with. The signing key is
+// kept as held when unchanged. The encryption key is kept when unchanged; a
+// changed one is filed active beside the old one, which is marked inactive
+// (the registry cannot drop a nested record, so the old one stays, retired:
+// the new key is published before the old one is retired, R25-11).
+func mergedKeys(held, wanted []any, sameSigning bool) []any {
+	var out []any
+	if sameSigning {
+		out = append(out, signingKeys(held)...)
+	} else {
+		out = append(out, signingKeys(wanted)...)
+	}
+	var newEnc Record
+	for _, k := range wanted {
+		if isEncryption(k) {
+			newEnc = asRecord(k)
+		}
+	}
+	for _, k := range held {
+		if !isEncryption(k) {
+			continue
+		}
+		old := copyRecord(asRecord(k))
+		if newEnc != nil && keyOf(old) == newEnc["key"] {
+			newEnc = nil // unchanged: keep the held record, as it is
+		} else {
+			// The key schema allows active or revoked only.
+			old["status"] = "revoked"
+		}
+		out = append(out, old)
+	}
+	if newEnc != nil {
+		out = append(out, newEnc)
+	}
+	return out
 }
 
 // storedAsWritten reads the entry back and refuses one the registry did not
@@ -165,7 +249,7 @@ func (s *Service) storedAsWritten(ctx context.Context, id, kid, key string) (Rec
 	if !found {
 		return nil, fmt.Errorf("the registry did not store %s's key as %s; signatures naming it would resolve to no key", id, kid)
 	}
-	if len(keys) != 1 || keyOf(keys[0]) != key {
+	if signing := signingKeys(keys); len(signing) != 1 || keyOf(signing[0]) != key {
 		return nil, fmt.Errorf("the registry did not store %s's key", id)
 	}
 	return stored, nil

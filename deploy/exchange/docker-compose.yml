@@ -146,13 +146,18 @@ services:
       VAULT_SECRET_ID: ${EXCHANGE_PREFIX:-exchange-a}-adapter-local-secret
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
       SSL_CERT_FILE: /tls/ca/ca.crt
-      # Sync (R1.4): the exchange-adapter service user's key for this stack's
-      # signals-search (--profile search). Until it is set, signals-search
-      # refuses the sync's publish and answers (401); nothing is copied.
-      SIGNALS_SEARCH_API_KEY: ${EXCHANGE_SIGNALS_SEARCH_API_KEY:-not-set}
+      # The secret of the Keycloak client exchange-adapter (R2.1-R2.3), in the
+      # Keycloak of the stack this exchange runs in. The Adapter's token for
+      # signals-dpg and signals-search comes from it: sync and publish (R1.4),
+      # confirms received and the action entry. Until it is set, they are
+      # refused (401); nothing is copied and no action is taken.
+      EXCHANGE_ADAPTER_CLIENT_SECRET: ${EXCHANGE_ADAPTER_CLIENT_SECRET:-not-set}
     volumes:
       - ./config:/app/config:ro
       - exchange-tls:/tls:ro
+      # Published documents the front door serves; the Operator API writes them
+      # on Publish (R2.10 D21).
+      - exchange-well-known:/srv/pub
     networks: [default, exchanges]
     ports:
       - "${EXCHANGE_PORT:-8092}:8081"
@@ -166,6 +171,24 @@ services:
       exchange-stub-upstream:
         condition: service_started
       exchange-registry:
+        condition: service_started
+
+  # Local API front (W10): what the API host's ingress does in a deployment.
+  # The web app's API URL points at it; perform goes to the Adapter, the rest
+  # to signals-api.
+  exchange-api-front:
+    image: nginx:1.27-alpine
+    container_name: ${EXCHANGE_PREFIX:-exchange-a}-api-front
+    restart: unless-stopped
+    environment:
+      ADAPTER_UPSTREAM: ${EXCHANGE_PREFIX:-exchange-a}-adapter:8081
+      SIGNALS_API_UPSTREAM: ${SIGNALS_API_UPSTREAM:-signals-api:2742}
+    volumes:
+      - ./edge/api-front.conf.template:/etc/nginx/templates/default.conf.template:ro
+    ports:
+      - "${EXCHANGE_API_FRONT_PORT:-2744}:80"
+    depends_on:
+      exchange-adapter:
         condition: service_started
 
   # Front door: the published documents and /discover, over TLS, on the
@@ -222,10 +245,11 @@ services:
       # Where register and publish read the item schemas this exchange serves.
       SIGNALS_API_URL: http://signals-api:2742
       # Purge target. With signals-search running (--profile search):
-      # http://signals-search-api:3100 and the exchange-adapter service user's
-      # API key. Unset: the purge goes to the stub.
+      # http://signals-search-api:3100. Unset: the purge goes to the stub.
       SIGNALS_SEARCH_URL: ${EXCHANGE_SIGNALS_SEARCH_URL:-http://exchange-stub-upstream:8080}
-      SIGNALS_SEARCH_API_KEY: ${EXCHANGE_SIGNALS_SEARCH_API_KEY:-}
+      # The purge is sent with the Adapter's Keycloak token, never an API key.
+      KEYCLOAK_TOKEN_URL: ${EXCHANGE_KEYCLOAK_TOKEN_URL:-http://keycloak:8080/realms/bluedots/protocol/openid-connect/token}
+      EXCHANGE_ADAPTER_CLIENT_SECRET: ${EXCHANGE_ADAPTER_CLIENT_SECRET:-not-set}
     volumes:
       - exchange-tls:/tls:ro
       - exchange-well-known:/srv/pub

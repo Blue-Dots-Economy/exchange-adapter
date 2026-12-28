@@ -119,6 +119,39 @@ class Publish(Base):
         self.assertEqual(descriptor["services"]["discovery"], f"https://{NETWORK}/network/discover")
         self.assertNotIn("operationalKeys", descriptor)
 
+    def write_enc(self, public):
+        held = json.loads(self.key_file.read_text())
+        held["encPublic"] = base64.b64encode(public).decode()
+        self.key_file.write_text(json.dumps(held))
+
+    def test_the_encryption_key_is_published_next_to_the_signing_key(self):
+        enc = b"\x07" * 32
+        self.write_enc(enc)
+        descriptor, keyset = self.publish()
+        o.verify(descriptor, keyset)  # the extra entry does not disturb the signing key
+        self.assertEqual(keyset["keys"][1], {"kty": "OKP", "crv": "X25519", "use": "enc",
+                                             "kid": o.enc_kid(enc), "x": o.b64url(enc)})
+        self.assertNotEqual(keyset["keys"][1]["kid"], KEY_OSID)
+        self.assertEqual(o.published_enc_key(keyset), enc)
+
+    def test_a_keys_file_without_an_encryption_key_publishes_none(self):
+        _, keyset = self.publish()
+        self.assertIsNone(o.published_enc_key(keyset))
+
+    def test_published_encryption_keys_are_checked(self):
+        x = o.b64url(b"\x01" * 32)
+        entry = {"kty": "OKP", "crv": "X25519", "use": "enc", "kid": "a", "x": x}
+        with self.assertRaisesRegex(o.FederationError, "two encryption keys"):
+            o.published_enc_key({"keys": [entry, {**entry, "kid": "b"}]})
+        with self.assertRaisesRegex(o.FederationError, "not marked for encryption"):
+            o.published_enc_key({"keys": [{**entry, "use": "sig"}]})
+        with self.assertRaisesRegex(o.FederationError, "want 32"):
+            o.published_enc_key({"keys": [{**entry, "x": "AAAA"}]})
+
+    def test_the_kid_is_derived_from_the_key(self):
+        # The Adapter derives it the same way (exchangeenvelope.KeyID); this vector is shared.
+        self.assertEqual(o.enc_kid(b"\x00" * 32), "enc-66687aadf862bd77")
+
     def test_schema_packs_is_one_url_serving_the_list(self):
         descriptor, _ = self.publish()
         self.assertEqual(descriptor["schemaPacks"], f"https://{NETWORK}/.well-known/schema-packs.json")
@@ -483,6 +516,20 @@ class Admission(Base):
                          [base64.b64encode(raw_public(self.traffic)).decode()])
         # A new key is a new kid, and the entry follows it rather than refusing.
         self.assertEqual([k["osid"] for k in held["keys"]], [rotated])
+
+    def test_the_peers_encryption_key_is_filed_and_follows_rotation(self):
+        first, second = b"\x09" * 32, b"\x0a" * 32
+        for rev, enc in ((2, first), (3, second)):
+            held = json.loads(self.key_file.read_text())
+            held["encPublic"] = base64.b64encode(enc).decode()
+            self.key_file.write_text(json.dumps(held))
+            self.publish(revision=rev)
+            self.admit() if rev == 2 else self.refresh()
+            self.assertEqual(o.active_enc_key(self.held()), base64.b64encode(enc).decode())
+        retired = [k for k in self.held()["keys"] if o.is_enc_key(k) and k["status"] == "revoked"]
+        self.assertFalse([k for k in self.held()["keys"] if "use" in k], "the Participant schema allows no use")
+        self.assertEqual(len(retired), 1)
+        self.assertEqual(len(o.signing_keys(self.held()["keys"])), 1)
 
     def test_replays_are_refused(self):
         self.admit()

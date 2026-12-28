@@ -18,7 +18,6 @@ import (
 
 const (
 	searchPublishPath     = "/v1/publish"
-	searchAPIKeyHeader    = "x-api-key"
 	maxSearchAnswerBytes  = 1 << 20
 	searchErrorBodyPrefix = 300
 )
@@ -50,19 +49,54 @@ type SearchResult struct {
 	Rejected  []SearchRejection `json:"rejected"`
 }
 
-// SearchPublisher publishes to one signals-search with the Adapter's key.
+// TokenSource is the Adapter's Keycloak token for signals-search (R2.1-R2.3,
+// A-1): one cached client-credentials token, replaced before it expires.
+type TokenSource interface {
+	Bearer(ctx context.Context) (string, error)
+	// Forget drops the held token, after signals-search rejected it.
+	Forget()
+}
+
+// SearchPublisher publishes to one signals-search with the Adapter's token.
 type SearchPublisher struct {
 	url    string
-	apiKey string
+	token  TokenSource
 	client *http.Client
 }
 
 // NewSearchPublisher builds a publisher for the signals-search at baseURL.
-func NewSearchPublisher(baseURL, apiKey string, timeout time.Duration) *SearchPublisher {
+func NewSearchPublisher(baseURL string, token TokenSource, timeout time.Duration) *SearchPublisher {
 	return &SearchPublisher{
 		url:    strings.TrimRight(baseURL, "/") + searchPublishPath,
-		apiKey: apiKey,
+		token:  token,
 		client: &http.Client{Timeout: timeout},
+	}
+}
+
+// post sends one page. A 401 means signals-search does not trust the token held
+// (rotated, or revoked): it is dropped and the page sent once more with a
+// fresh one.
+func (p *SearchPublisher) post(ctx context.Context, body []byte) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		bearer, err := p.token.Bearer(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("no token for signals-search: %w", err)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.url, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", bearer)
+		res, err := p.client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if res.StatusCode != http.StatusUnauthorized || attempt > 0 {
+			return res, nil
+		}
+		_ = res.Body.Close()
+		p.token.Forget()
 	}
 }
 
@@ -76,14 +110,7 @@ func (p *SearchPublisher) Publish(ctx context.Context, req SearchPublish) (Searc
 	if err != nil {
 		return SearchResult{}, fmt.Errorf("signals-search publish: building the body: %w", err)
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.url, bytes.NewReader(body))
-	if err != nil {
-		return SearchResult{}, fmt.Errorf("signals-search publish: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set(searchAPIKeyHeader, p.apiKey)
-
-	res, err := p.client.Do(httpReq)
+	res, err := p.post(ctx, body)
 	if err != nil {
 		return SearchResult{}, fmt.Errorf("signals-search publish: %w", err)
 	}

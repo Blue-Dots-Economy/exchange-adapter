@@ -6,9 +6,11 @@ package catalogcrawler
 
 import (
 	"fmt"
-	"os"
 	"strings"
 	"time"
+
+	"github.com/beckn-one/beckn-onix/pkg/exchange/servicetoken"
+	"github.com/beckn-one/beckn-onix/pkg/plugin/implementation/catalogcrawler/internal/sink"
 )
 
 const (
@@ -30,9 +32,10 @@ const (
 
 	// Where a sync's pages go: Beckn catalog/publish (upstream), or this
 	// exchange's signals-search /v1/publish (Blue Dots).
-	cfgFederationSink         = "federationSink"
-	cfgSignalsSearchURL       = "signalsSearchUrl"
-	cfgSignalsSearchAPIKeyEnv = "signalsSearchApiKeyEnv" // the environment variable holding the key
+	// The Adapter calls signals-search with its Keycloak token (R2.1-R2.3, A-1):
+	// settings tokenUrl, clientId and clientSecretEnv, read by servicetoken.
+	cfgFederationSink   = "federationSink"
+	cfgSignalsSearchURL = "signalsSearchUrl"
 )
 
 // Values of signingKeyFrom.
@@ -70,7 +73,8 @@ type federationConfig struct {
 
 	sink             string // federationSinkBeckn or federationSinkSignalsSearch
 	signalsSearchURL string
-	signalsSearchKey string
+	// signalsSearchToken is the Adapter's token for signals-search.
+	signalsSearchToken sink.TokenSource
 }
 
 // toSignalsSearch reports whether pages go to signals-search.
@@ -114,9 +118,12 @@ func federationConfigFrom(config map[string]string) (federationConfig, error) {
 	cfg.refreshBy = refreshBy
 	if cfg.sink == federationSinkSignalsSearch {
 		cfg.signalsSearchURL = strings.TrimSpace(config[cfgSignalsSearchURL])
-		if env := strings.TrimSpace(config[cfgSignalsSearchAPIKeyEnv]); env != "" {
-			cfg.signalsSearchKey = strings.TrimSpace(os.Getenv(env))
+		tokenCfg, err := servicetoken.ConfigFrom(config)
+		if err != nil {
+			return federationConfig{}, fmt.Errorf("catalogcrawler: %w when %q is %q",
+				err, cfgFederationSink, federationSinkSignalsSearch)
 		}
+		cfg.signalsSearchToken = servicetoken.New(tokenCfg)
 	}
 
 	if err := cfg.usable(); err != nil {
@@ -153,9 +160,10 @@ func (cfg federationConfig) usable() error {
 			return fmt.Errorf("catalogcrawler: config %q is required when %q is %q",
 				cfgSignalsSearchURL, cfgFederationSink, federationSinkSignalsSearch)
 		}
-		if cfg.signalsSearchKey == "" {
-			return fmt.Errorf("catalogcrawler: config %q must name a set environment variable when %q is %q",
-				cfgSignalsSearchAPIKeyEnv, cfgFederationSink, federationSinkSignalsSearch)
+		if cfg.signalsSearchToken == nil {
+			return fmt.Errorf("catalogcrawler: the token settings (%q, %q, %q) are required when %q is %q",
+				servicetoken.SettingTokenURL, servicetoken.SettingClientID, servicetoken.SettingClientSecret,
+				cfgFederationSink, federationSinkSignalsSearch)
 		}
 	default:
 		return fmt.Errorf("catalogcrawler: config %q is %q; want %q or %q",

@@ -17,7 +17,7 @@
         "requestId": { "type": "string" },
         "action": {
           "type": "string",
-          "enum": ["connect", "request_received", "approve", "reject", "accepted_received", "suspend", "resume", "mappings", "remove", "resend"]
+          "enum": ["connect", "request_received", "approve", "reject", "accepted_received", "suspend", "resume", "mappings", "remove", "resend", "publish"]
         },
         "actor": { "description": "The Operator's username, or peer for a message from the other exchange.", "type": "string", "maxLength": 255 },
         "statusBefore": { "type": "string" },

@@ -14,7 +14,7 @@ our registry entry.
 Copied from OpenAgriNet's oanfed.py; see SOURCE for what changed.
 """
 
-import argparse, base64, binascii, http.client, json, os, pathlib, re, ssl, sys, urllib.error, urllib.parse, urllib.request
+import argparse, base64, binascii, hashlib, http.client, json, os, pathlib, re, ssl, sys, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
@@ -99,6 +99,51 @@ def unb64url(encoded):
 def jwk(public, kid):
     """The JWK for a raw Ed25519 public key."""
     return {"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": b64url(public)}
+
+
+def enc_kid(public):
+    """The id an encryption key is published and named by: derived from the key, as
+    exchangeenvelope.KeyID does in the Adapter, so sender and receiver agree on it."""
+    return "enc-" + hashlib.sha256(public).hexdigest()[:16]
+
+
+def jwk_enc(public):
+    """The JWK for a raw X25519 public key (C121)."""
+    return {"kty": "OKP", "crv": "X25519", "use": "enc", "kid": enc_kid(public), "x": b64url(public)}
+
+
+def load_enc_public(path):
+    """The X25519 public key in a keys file ("encPublic", base64), or None when it has none."""
+    try:
+        held = json.loads(pathlib.Path(path).read_text()).get("encPublic")
+    except (ValueError, OSError):
+        return None
+    if not held:
+        return None
+    try:
+        raw = base64.b64decode(held, validate=True)
+    except (ValueError, binascii.Error) as err:
+        raise FederationError(f"{path} encPublic is not base64: {err}") from err
+    if len(raw) != 32:
+        raise FederationError(f"{path} encPublic is {len(raw)} bytes, want 32")
+    return raw
+
+
+def published_enc_key(keyset):
+    """The X25519 key a JWKS publishes with use enc (C121), as raw bytes, or None. Two are refused."""
+    found = None
+    for entry in (keyset or {}).get("keys", []):
+        if not isinstance(entry, dict) or entry.get("kty") != "OKP" or entry.get("crv") != "X25519":
+            continue
+        if entry.get("use") != "enc":
+            raise FederationError(f"key {entry.get('kid')!r} is an X25519 key that is not marked for encryption")
+        raw = unb64url(entry.get("x", ""))
+        if len(raw) != 32:
+            raise FederationError(f"key {entry.get('kid')!r} is {len(raw)} bytes, want 32")
+        if found is not None:
+            raise FederationError("JWKS holds two encryption keys")
+        found = raw
+    return found
 
 
 def load_signing_key(path):
@@ -514,6 +559,10 @@ def cmd_publish(args):
     packs = validate_schema_packs(registry.schema_packs())
     signed = sign(descriptor, network_key, key_id)
     keyset = {"keys": [network_jwk]}
+    # The key other exchanges encrypt action messages to (C121), when the keys file holds one.
+    enc_public = load_enc_public(args.keys)
+    if enc_public is not None:
+        keyset["keys"].append(jwk_enc(enc_public))
     # Checked as a peer would, before anything is written.
     verify(signed, keyset)
 
@@ -641,6 +690,13 @@ def peer_record(descriptor, keyset):
               "revision": descriptor["revision"]}
     if "projectionTtl" in descriptor:
         record["projectionTtl"] = descriptor["projectionTtl"]
+    enc = published_enc_key(keyset)
+    if enc is not None:
+        # The key senders encrypt to (R25-11), read back by the Adapter's registry
+        # plugin as EncrPublicKey. Filed after the signing key, which stays first.
+        record["keys"].append({"alg": "x25519", "status": "active",
+                               "validFrom": descriptor["issuedAt"],
+                               "key": base64.b64encode(enc).decode()})
     return kid, record
 
 
@@ -655,15 +711,15 @@ def file_peer(registry, descriptor, keyset):
         # Sunbird keeps a supplied osid only without its "1-" prefix, and only
         # on create: it prepends one itself, so passing the kid whole stores
         # 1-1-<uuid> and no signature naming the kid resolves.
-        created = {**record, "keys": [{**record["keys"][0],
-                                      "osid": kid.removeprefix("1-")}]}
+        created = {**record, "keys": [{**record["keys"][0], "osid": kid.removeprefix("1-")},
+                                      *record["keys"][1:]]}
         registry.create(created)
     else:
         if descriptor["revision"] < (held.get("revision") or 0):
             raise FederationError(
                 f"revision {descriptor['revision']} is below the {held['revision']} we hold; "
                 f"refusing a replay")
-        same_key = [k.get("key") for k in held.get("keys") or []] == [record["keys"][0]["key"]]
+        same_key = [k.get("key") for k in signing_keys(held.get("keys"))] == [record["keys"][0]["key"]]
         # A descriptor without projectionTtl states none. The registry merges
         # updates and refuses null, so a value held from an earlier revision
         # cannot be cleared: it is not compared, and the operator is told.
@@ -675,10 +731,49 @@ def file_peer(registry, descriptor, keyset):
         if "projectionTtl" not in record and held.get("projectionTtl") is not None:
             print(f"  {record['participantId']} no longer states projectionTtl; the registry keeps "
                   f"{held['projectionTtl']} from an earlier revision")
-        if same_key:
-            record["keys"] = held["keys"]
+        record["keys"] = merged_keys(held.get("keys") or [], record["keys"], same_key)
         registry.update({**held, **record})
-    return stored_as_written(registry, record["participantId"], kid, record["keys"][0]["key"])
+    stored = stored_as_written(registry, record["participantId"], kid, record["keys"][0]["key"])
+    wanted = [k["key"] for k in record["keys"] if is_enc_key(k) and k.get("status") == "active"]
+    if wanted and active_enc_key(stored) != wanted[0]:
+        raise FederationError(f"the registry did not store {record['participantId']}'s encryption key")
+    return stored
+
+
+def is_enc_key(k):
+    """An encryption key: the Participant schema carries the purpose in alg (x25519 encrypts)."""
+    return str(k.get("alg", "")).lower() == "x25519"
+
+
+def signing_keys(keys):
+    return [k for k in keys or [] if not is_enc_key(k)]
+
+
+def active_enc_key(entry):
+    """The active encryption key an entry holds (base64), or None."""
+    for k in entry.get("keys") or []:
+        if is_enc_key(k) and k.get("status") == "active":
+            return str(k.get("key", "")).removeprefix("base64:")
+    return None
+
+
+def merged_keys(held, wanted, same_signing):
+    """The keys an updated entry is filed with: the signing key as held when unchanged; the
+    encryption key as held when unchanged, else the new one active beside the old, which is
+    retired (the registry cannot drop a nested record)."""
+    out = list(signing_keys(held)) if same_signing else [wanted[0]]
+    new_enc = next((k for k in wanted if is_enc_key(k)), None)
+    for k in held:
+        if not is_enc_key(k):
+            continue
+        if new_enc is not None and k.get("key") == new_enc["key"]:
+            new_enc = None
+            out.append(k)
+        else:
+            out.append({**k, "status": "revoked"})
+    if new_enc is not None:
+        out.append(new_enc)
+    return out
 
 
 def stored_as_written(registry, participant_id, kid, key):
@@ -693,7 +788,7 @@ def stored_as_written(registry, participant_id, kid, key):
         raise FederationError(
             f"the registry did not store {participant_id}'s key as {kid}; "
             f"signatures naming it would resolve to no key")
-    if [k.get("key") for k in stored.get("keys") or []] != [key]:
+    if [k.get("key") for k in signing_keys(stored.get("keys"))] != [key]:
         raise FederationError(f"the registry did not store {participant_id}'s key")
     return stored
 
