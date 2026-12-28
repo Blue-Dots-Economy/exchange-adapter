@@ -361,3 +361,72 @@ class Http(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Init(unittest.TestCase):
+    """init: register, then publish only when nothing is published yet (R2.6)."""
+
+    def setUp(self):
+        self.out = pathlib.Path(tempfile.mkdtemp())
+        self.calls = []
+        for name in ("cmd_register", "cmd_publish"):
+            real = getattr(bluedots, name)
+            self.addCleanup(setattr, bluedots, name, real)
+        bluedots.cmd_register = lambda _a: self.calls.append("register")
+        bluedots.cmd_publish = lambda a: self.calls.append(("publish", a.projection_ttl, a.revision))
+        patcher = unittest.mock.patch.dict(o.os.environ, {"EXCHANGE_ID": OWN, "WELL_KNOWN_OUT": str(self.out)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_first_start_registers_and_publishes(self):
+        bluedots.cmd_init(argparse.Namespace())
+        self.assertEqual(self.calls, ["register", ("publish", 7200, None)])
+
+    def test_a_restart_does_not_publish_again(self):
+        well_known = self.out / ".well-known"
+        well_known.mkdir(parents=True)
+        (well_known / pathlib.PurePosixPath(o.WELL_KNOWN_DESCRIPTOR).name).write_text('{"revision": 3}')
+        real = o.last_published_revision
+        self.addCleanup(setattr, o, "last_published_revision", real)
+        o.last_published_revision = lambda _p: 3
+        bluedots.cmd_init(argparse.Namespace())
+        self.assertEqual(self.calls, ["register"])
+
+    def test_the_projection_ttl_comes_from_the_setting(self):
+        with unittest.mock.patch.dict(o.os.environ, {"EXCHANGE_PROJECTION_TTL": "3600"}):
+            bluedots.cmd_init(argparse.Namespace())
+        self.assertEqual(self.calls[-1], ("publish", 3600, None))
+
+
+class Register(unittest.TestCase):
+    """register files its keys as the Participant schema allows: no use field."""
+
+    def test_the_encryption_key_is_filed_by_alg_without_use(self):
+        created = []
+
+        class Registry:
+            def __init__(self, *_a):
+                pass
+
+            def participant(self, _id):
+                return None
+
+            def create(self, record):
+                created.append(record)
+
+            def _search(self, *_a):
+                return [{}]
+
+        for name, value in (("Registry", Registry), ("stored_as_written", lambda *_a: None)):
+            self.addCleanup(setattr, o, name, getattr(o, name))
+            setattr(o, name, value)
+        for name, value in (("vault_keyset", lambda _id: {"uniqueKeyID": "1-k", "signingPublicKey": "sig",
+                                                            "encrPublicKey": "enc"}),
+                            ("signals_schemas", lambda: [])):
+            self.addCleanup(setattr, bluedots, name, getattr(bluedots, name))
+            setattr(bluedots, name, value)
+        with unittest.mock.patch.dict(o.os.environ, {"EXCHANGE_ID": OWN, "REGISTRY_URL": "http://registry"}):
+            bluedots.cmd_register(argparse.Namespace())
+        keys = created[0]["keys"]
+        self.assertEqual([k["alg"] for k in keys], ["ed25519", "x25519"])
+        self.assertFalse([k for k in keys if "use" in k])

@@ -33,7 +33,7 @@ Environment:
     HANDSHAKE_LOG             log file (default /var/log/exchange/handshake.log)
 """
 
-import importlib, json, os, pathlib, re, sys, tempfile, urllib.error, urllib.parse, urllib.request
+import argparse, importlib, json, os, pathlib, re, sys, tempfile, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 
 # handshake.py, as the module that is running: it passes itself to extend(),
@@ -302,7 +302,7 @@ def cmd_register(args):
             # create; it prepends its own. So the key lands under kid exactly.
             "keys": [{"osid": kid.removeprefix("1-"), "alg": "ed25519", "key": public,
                       "status": "active", "validFrom": now_utc()},
-                     *([{"alg": "x25519", "use": "encr", "key": keyset["encrPublicKey"],
+                     *([{"alg": "x25519", "key": keyset["encrPublicKey"],
                          "status": "active", "validFrom": now_utc()}]
                        if keyset.get("encrPublicKey") else [])],
         })
@@ -465,6 +465,27 @@ def check_source_packs(args, entries):
                 f"state that it age-gates {scope[0]}/{scope[1]} (ageGatedDomains in its descriptor)")
 
 
+def cmd_init(args):
+    """First start (R2.6): register this exchange, then publish it once. Run by
+    the deployment's init container on every start; once a descriptor is
+    published it does nothing more, so a restart never raises the revision.
+    Publishing again (a new schema, another projection TTL) is done from the
+    aggregator console."""
+    cmd_register(args)
+    out = env("WELL_KNOWN_OUT")
+    descriptor = pathlib.Path(out) / ".well-known" / pathlib.PurePosixPath(h.WELL_KNOWN_DESCRIPTOR).name
+    held = h.last_published_revision(descriptor)
+    if held > 0:
+        print(f"{exchange_id()} is already published at revision {held}; nothing to do")
+        return None
+    ttl = os.environ.get("EXCHANGE_PROJECTION_TTL", "7200").strip()
+    return cmd_publish(argparse.Namespace(
+        network_id=None, registry_url=None, registry_timeout=30, out=out, revision=None, keys=None,
+        operator=os.environ.get("EXCHANGE_OPERATOR", ""),
+        operating_profile=os.environ.get("HANDSHAKE_OPERATING_PROFILE", "OAN/v0.1,Beckn/v2"),
+        status="Active", projection_ttl=int(ttl) if ttl else None))
+
+
 def cmd_admit(args):
     """OAN's admit; for a source, also the schemaMappings named by --map, after
     checking that each pack can be stored here."""
@@ -557,6 +578,9 @@ def extend(commands, module=None):
 
     register = commands.add_parser("register", help="create our own entry from the Vault keyset")
     register.set_defaults(run=logged("register", cmd_register))
+
+    init = commands.add_parser("init", help="first start: register, then publish once (init container)")
+    init.set_defaults(run=logged("init", cmd_init))
 
     remove = commands.add_parser("remove", help="delete a peer's entry and purge its records")
     remove.add_argument("--network-id", required=True, help="the peer, by its domain")

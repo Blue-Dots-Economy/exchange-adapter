@@ -228,7 +228,7 @@ services:
       context: ./federation
     profiles: ["tools"]
     container_name: ${EXCHANGE_PREFIX:-exchange-a}-handshake
-    environment:
+    environment: &handshake-env
       EXCHANGE_ID: ${EXCHANGE_ID:-exchange-a.local}
       HANDSHAKE_NETWORK_ID: ${EXCHANGE_ID:-exchange-a.local}
       EXCHANGE_NAME: ${EXCHANGE_NAME:-Exchange A}
@@ -255,6 +255,35 @@ services:
       - exchange-well-known:/srv/pub
       - exchange-handshake-log:/var/log/exchange
     networks: [default, exchanges]
+
+  # First start (R2.6): registers this exchange and publishes it once, so a new
+  # install is ready for a handshake with no Operator step. On later starts it
+  # finds the published descriptor and does nothing; publishing again is done
+  # from the aggregator console. Retries while the registry is still starting.
+  exchange-init:
+    image: exchange-federation:dev
+    build:
+      context: ./federation
+    container_name: ${EXCHANGE_PREFIX:-exchange-a}-init
+    command: ["init"]
+    environment:
+      <<: *handshake-env
+      EXCHANGE_PROJECTION_TTL: ${EXCHANGE_PROJECTION_TTL:-7200}
+    volumes:
+      - exchange-tls:/tls:ro
+      - exchange-well-known:/srv/pub
+      - exchange-handshake-log:/var/log/exchange
+    networks: [default, exchanges]
+    restart: on-failure:30
+    depends_on:
+      exchange-keygen:
+        condition: service_completed_successfully
+      exchange-certs:
+        condition: service_completed_successfully
+      exchange-registry:
+        condition: service_started
+      signals-api:
+        condition: service_healthy
 
 networks:
   exchanges:
