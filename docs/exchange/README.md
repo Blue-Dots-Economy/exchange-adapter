@@ -77,8 +77,10 @@ aggregator-dpg console, which call the Adapter's Operator APIs:
 approves a request before any data flows, and every change is recorded
 as a `HandshakeEvent` in the registry.
 
-`handshake.py` keeps what an exchange does for itself: its own registry entry
-and its published documents. It is OpenAgriNet's federation tool, copied with
+`register` and `publish` (this exchange's own registry entry and published
+documents) are the **Publish** action on the same pages; the Adapter writes the
+files the front door serves. `handshake.py` keeps the Release 1 commands for
+recovery. It is OpenAgriNet's federation tool, copied with
 its user-facing names made configurable, plus Blue Dots commands
 (`deploy/exchange/federation/`; origin and changes in `SOURCE`). Run it as the
 exchange it acts for:
@@ -91,8 +93,8 @@ docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
 
 | Command | What it does |
 |---|---|
-| `register` | Creates our own registry entry from the Vault keyset, and one schema pack per item schema signals serves. Create only; re-run after signals adds an item schema. |
-| `publish` | Signs and writes our documents: `/.well-known/exchange`, `jwks.json`, `schema-packs.json`, and each item schema under `/schemas/`. Re-run after any change to our entry or to signals' item schemas. |
+| `register` | Recovery; the console's **Publish** does this the first time. Creates our own registry entry from the Vault keyset, and one schema pack per item schema signals serves. Create only; re-run after signals adds an item schema. |
+| `publish` | Recovery; use the console's **Publish**. Signs and writes our documents: `/.well-known/exchange`, `jwks.json`, `schema-packs.json`, and each item schema under `/schemas/`. Re-run after any change to our entry or to signals' item schemas. |
 | `verify --network-id <id>` | Fetches a peer's documents and checks their signature. Changes nothing. |
 | `purge --network-id <id>` | Deletes the records copied from a peer again, after a suspend or remove whose purge failed |
 | `admit`, `suspend`, `remove`, `list`, `refresh` | Release 1 commands, kept for recovery. Use the aggregator console instead; do not mix both on one peer. `suspend` here withdraws one direction and leaves the peer `inactive`, which the console cannot resume |
@@ -101,8 +103,8 @@ Connect A and B:
 
 | Step | Where |
 |---|---|
-| 1 | `register` on A and on B |
-| 2 | `publish` on A and on B |
+| 1 | A's and B's aggregator console, **Exchange** → **This exchange**: **Publish** |
+| 2 | Check `https://<exchange id>/.well-known/exchange` answers on each front door |
 | 3 | A's aggregator console, **Exchange** → **Connect**: `exchange-b.local`, B's packs and mappings, **Send request** |
 | 4 | B's aggregator console, **Exchange** → **Requests**: **Approve** |
 | 5 | For B to copy from A: the same with the roles swapped |
@@ -172,18 +174,19 @@ sync applies the mapping (Sync, below), and stores the copy with the target pack
 | 3 | Copies held under the old pack expire at `projectionTtl` or are deleted by the next complete sync; records the source still holds under its old item type are not served or shared (R1.9 Q57) |
 
 The purge calls `DELETE /v1/exchanges/<id>/records` on signals-search with the
-`exchange-adapter` service user's API key. It goes to the stack's stub unless
-both variables below are set when the command runs:
+Adapter's Keycloak token (client `exchange-adapter`; see Adapter service auth).
+It goes to the stack's stub unless `EXCHANGE_SIGNALS_SEARCH_URL` is set when the
+command runs:
 
 | Variable | Value |
 |---|---|
 | `EXCHANGE_SIGNALS_SEARCH_URL` | `http://signals-search-api:3100` (signals-search started with `--profile search` in that stack) |
-| `EXCHANGE_SIGNALS_SEARCH_API_KEY` | That stack's `exchange-adapter` key, printed by `pnpm --filter api db:seed:services` in signals-dpg |
+| `EXCHANGE_ADAPTER_CLIENT_SECRET` | The `exchange-adapter` client secret of that stack's Keycloak (local realm: `exchange-adapter-dev-secret-change-me`) |
+| `EXCHANGE_KEYCLOAK_TOKEN_URL` | Only when the token endpoint is not `http://keycloak:8080/realms/bluedots/protocol/openid-connect/token` |
 
-`run.sh` reads A's values as `EXCHANGE_A_SIGNALS_SEARCH_URL` and
-`EXCHANGE_A_SIGNALS_SEARCH_API_KEY`; with both set and A's signals-search running,
-it also checks that `remove` on A deletes B's copies from signals-search. B's
-purge always goes to B's stub.
+`run.sh` reads A's signals-search URL as `EXCHANGE_A_SIGNALS_SEARCH_URL`; with it
+set and A's signals-search running, it also checks that `remove` on A deletes B's
+copies from signals-search. B's purge always goes to B's stub.
 
 ## Sync
 
@@ -226,7 +229,8 @@ Crawler settings (`plugins.crawler.config`):
 | `federationEnabled` | `false` | `"true"` runs the sync |
 | `signingKeyFrom` | `config` | `keyManager`: sign with the keyset of the top-level `plugins.keyManager` (Vault); ADR-0005 |
 | `federationSink` | `beckn` | `signalsSearch`: publish to signals-search |
-| `signalsSearchUrl`, `signalsSearchApiKeyEnv` | - | signals-search, and the environment variable holding the `exchange-adapter` key |
+| `signalsSearchUrl` | - | signals-search |
+| `tokenUrl`, `clientId`, `clientSecretEnv` | - | The Adapter's Keycloak token for signals-search (client credentials, client `exchange-adapter`); `clientSecretEnv` names the environment variable holding the secret. The same three settings serve every Adapter call to signals-dpg and signals-search; no `x-api-key` is sent |
 | `federationRefreshSeconds` | `900` | Interval for every source exchange |
 | `federationRefresh.<exchangeId>` | - | Interval for one exchange |
 | `federationPageSize` | `100` | Records per page (signals-search's maximum) |
@@ -242,11 +246,67 @@ curl -s -X POST localhost:8092/crawl/sync -H 'Content-Type: application/json' \
 
 `/crawl/` is on the adapter's internal port only, never on the front door.
 
-`exchangeSync` takes `signalsSearchUrl`, `signalsSearchApiKeyEnv` and
-`timeoutSeconds` (default 10). Locally both read the key from
-`SIGNALS_SEARCH_API_KEY`, set from `EXCHANGE_SIGNALS_SEARCH_API_KEY` in each stack;
-until it is set, signals-search refuses the calls and nothing is copied. With a
+`exchangeSync` takes `signalsSearchUrl`, the token settings above and
+`timeoutSeconds` (default 10). Locally both read the client secret from
+`EXCHANGE_ADAPTER_CLIENT_SECRET`, set the same way in each stack; until it is set,
+signals-search refuses the calls and nothing is copied. With a
 live job posting on B, `run.sh` checks that A holds a copy of each.
+
+## Adapter service auth
+
+Every call the Adapter makes to signals-dpg or signals-search carries a Keycloak
+client-credentials token of the client `exchange-adapter` (decided 2026-12-22).
+No API key and no instance HMAC.
+
+| Caller | Header |
+|---|---|
+| Sync (`/v2/discover`), publish and purge on signals-search | `Authorization: Bearer <token>` |
+| Peer route and update-status on signals-dpg | `Authorization: Bearer <token>` |
+| Action entry forwarding a user's perform to signals-dpg | `x-exchange-service-token: Bearer <token>`; the user's own headers are passed unchanged |
+
+| Setting | Where | Value locally |
+|---|---|---|
+| `tokenUrl`, `clientId`, `clientSecretEnv` | Every module that calls signals services (YAML anchor `serviceToken`) | `http://keycloak:8080/realms/bluedots/protocol/openid-connect/token`, `exchange-adapter`, `EXCHANGE_ADAPTER_CLIENT_SECRET` |
+| `KEYCLOAK_SERVICE_CLIENT_IDS` | signals-api | includes `exchange-adapter` |
+| `KEYCLOAK_ISSUER_URL`, `KEYCLOAK_JWKS_URL`, `EXCHANGE_ADAPTER_CLIENT_ID` | signals-search | the realm's browser-facing issuer, its internal JWKS URL, `exchange-adapter` |
+
+The token's issuer must be the one signals-dpg and signals-search check (the
+browser-facing Keycloak URL). The local Keycloak pins it with `KC_HOSTNAME`
+(signals-dpg `local-setup/docker-compose.yml`), so a token fetched from
+`http://keycloak:8080` carries it too.
+
+## Actions across exchanges
+
+A user on exchange A acts on a copy of a record held by exchange B (R2.1-R2.3;
+plan and contracts in `docs/plans/R2.1-R2.3-*`). Every exchange runs both sides.
+
+| Step | Who | What |
+|---|---|---|
+| 1 | Web app → Adapter A action entry | `POST /api/v1/action/perform` or `/perform/bulk`, through the API host's ingress (locally the API front, below) |
+| 2 | Adapter A → signals-dpg A | The same request plus the Adapter's token. A local target is performed as before; for a copy, signals-dpg A runs the user's checks, stores a `requested` copy row and answers with the prepared request |
+| 3 | Adapter A → front door B `/confirm` | Signed Beckn `confirm`, `transactionId` = the copy row's `action_id`, target mapped back to B's pack, source network = A's exchange id |
+| 4 | Adapter B → signals-dpg B peer route | After the signature, the agreement (A a requester of the pack) and a lock on (A, `action_id`) |
+| 5 | Adapter B → Adapter A | Signed `on_confirm` in the same HTTP answer |
+| 6 | Adapter A → signals-dpg A update-status | B's status written to the copy row, or `failed` with B's code |
+| 7 | Adapter A → web app | The answer with the prepared request removed |
+
+Repeats are answered once: B stores the action under A's `action_id`. If B does
+not answer, the copy row stays `requested` and the app shows "Pending".
+
+### Local API front
+
+`exchange-api-front` (nginx, `edge/api-front.conf.template`) stands in for the
+API host's ingress on a local stack: the two perform paths go to the Adapter, the
+rest to signals-api; preflights go to signals-api. The web app's API URL points
+at it (signals-dpg `local-setup/ui-config.a.js` and `ui-config.b.js`).
+
+| Stack | Front | Web app config |
+|---|---|---|
+| A | `http://localhost:2744` (`EXCHANGE_API_FRONT_PORT`, default) | `UI_CONFIG_JS=./ui-config.a.js` |
+| B | `http://localhost:2745` (`EXCHANGE_API_FRONT_PORT=2745`) | `UI_CONFIG_JS=./ui-config.b.js` |
+
+signals-api also needs `EXCHANGE_ACTIONS_ENABLED=true`; until then an action on
+a copy is refused `EXCHANGE_ACTIONS_DISABLED`.
 
 ## Signing and verification
 

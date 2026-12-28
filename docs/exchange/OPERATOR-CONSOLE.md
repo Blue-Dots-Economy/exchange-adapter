@@ -15,7 +15,7 @@ recorded with the person who made it.
 | Shown when | The aggregator API has `EXCHANGE_ADAPTER_URL` set |
 | Who approves | The exchange that shares its data. A request waits until its network admin approves |
 | Adapter access | The aggregator API's Keycloak client-credentials token (client `aggregator-dpg`), and header `x-exchange-actor` with the person's email |
-| Scripts still used | `register` and `publish` (this exchange's own entry and documents) |
+| First step | **Publish** this exchange (panel **This exchange**). **Connect** stays disabled until it is published |
 
 ```mermaid
 sequenceDiagram
@@ -41,6 +41,23 @@ sequenceDiagram
 | `accepted` | The same, and that it answers a pending request this exchange sent to that sender |
 
 ## Tasks
+
+### Publish this exchange
+
+Each exchange publishes its own signed documents before it connects: its
+identity, its public key and the packs it offers. The other exchange reads them
+to verify every message.
+
+| Step | Console (**Exchange** → **This exchange**) | aggregator API |
+|---|---|---|
+| 1 | Check **State**: Not registered, Registered, not published, or Published, revision n | `GET /v1/exchange/self` |
+| 2 | Set **Projection TTL (seconds)**: how long another exchange keeps a copy (default 7200) | - |
+| 3 | **Publish**, confirm. The first time, this also registers this exchange | `POST /v1/exchange/self/publish` `{"projectionTtl"}` |
+| 4 | **State** shows the new revision; **Key fingerprint** and **Packs offered** are filled | - |
+
+Publish again after signals' item schemas change (a schema added, or no longer
+served). Each publish is recorded with the person who made it
+(`GET /v1/exchange/events?exchangeId=<this exchange's id>`).
 
 ### Connect to another exchange
 
@@ -116,6 +133,8 @@ the error of a failed action. API: `GET /v1/exchange/events?exchangeId={id}`.
 | `GET /v1/exchange/requests` | Requests; `direction=incoming\|outgoing`, `state` |
 | `POST /v1/exchange/requests/{requestId}/approve`, `/reject`, `/resend` | The request |
 | `GET /v1/exchange/events` | History; `exchangeId` to filter |
+| `GET /v1/exchange/self` | This exchange: `registered`, `published`, `revision`, `issuedAt`, `projectionTtl`, `keyFingerprint`, `schemaPacks` |
+| `POST /v1/exchange/self/publish` | Registers the first time, then signs and publishes at the next revision; returns the same view |
 
 The Adapter's Operator APIs are the same paths under `/exchange/v1/operator`,
 called only by the aggregator API.
@@ -139,7 +158,8 @@ page to see the result.
 |---|---|---|
 | No **Exchange** in the menu | The user lacks `exchange.operate`, or `EXCHANGE_ADAPTER_URL` is not set | Assign the capability; set the URL on the aggregator API |
 | `EXCHANGE_ADAPTER_AUTH_FAILED` | The Adapter does not accept the token: wrong `issuer`, `jwksUrl` or `clientIds` in its `operatorApi` settings | Match them to the realm and client the aggregator API uses |
-| **Check** shows the other exchange could not be verified | Its documents are unreachable or their signature fails | Ask its network admin to run `publish`; check its front door serves `/.well-known/exchange` |
+| **Connect** is disabled | This exchange is not published | **Publish** in **This exchange** |
+| **Check** shows the other exchange could not be verified | Its documents are unreachable or their signature fails | Ask its network admin to **Publish**; check its front door serves `/.well-known/exchange` |
 | A request shows a delivery error | The other exchange was unreachable | **Resend** in **Requests** once it is up |
 | A request is Expired | Not answered within 7 days | Send a new request |
 | A mapping change has no effect | The Adapter still holds the old file for that URL | Save the mapping under a new file name |
