@@ -16,6 +16,7 @@ import (
 
 	"github.com/beckn-one/beckn-onix/pkg/log"
 	"github.com/beckn-one/beckn-onix/pkg/model"
+	"github.com/beckn-one/beckn-onix/pkg/plugin/implementation/jsonmapper"
 )
 
 // HandshakeRequest states.
@@ -24,6 +25,8 @@ const (
 	stateGranted = "granted"
 	stateDenied  = "denied"
 	stateExpired = "expired"
+	// stateWithdrawn: the taker withdrew a request that was pending.
+	stateWithdrawn = "withdrawn"
 
 	incoming = "incoming"
 	outgoing = "outgoing"
@@ -31,8 +34,9 @@ const (
 
 // Paths on a peer's front door where handshake messages are sent.
 const (
-	PathRequest  = "/exchange/v1/handshake/request"
-	PathAccepted = "/exchange/v1/handshake/accepted"
+	PathRequest   = "/exchange/v1/handshake/request"
+	PathAccepted  = "/exchange/v1/handshake/accepted"
+	PathWithdrawn = "/exchange/v1/handshake/withdrawn"
 )
 
 // ActorPeer is the actor recorded for a change another exchange's message made.
@@ -50,6 +54,12 @@ type Error struct {
 	Status  int
 	Code    string
 	Message string
+	// Problems are listed in the answer when set: what is wrong with a
+	// mapping the Operator wrote (MAPPING_INVALID).
+	Problems []jsonmapper.Problem
+	// Packs are listed in the answer when set: the packs a refusal is about
+	// (PACKS_ALREADY_GRANTED, REQUEST_PENDING).
+	Packs []string
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -70,6 +80,11 @@ func conflict(format string, args ...any) error {
 	return fail(http.StatusConflict, "CONFLICT", format, args...)
 }
 
+// notPending refuses a change that needs a pending request.
+func notPending(format string, args ...any) error {
+	return fail(http.StatusConflict, "NOT_PENDING", format, args...)
+}
+
 func peerFailed(err error) error {
 	return fail(http.StatusBadGateway, "PEER_UNVERIFIED", "%s", err.Error())
 }
@@ -88,6 +103,12 @@ type Service struct {
 	// Publisher is set on the Operator module: this exchange's own entry and
 	// published documents (register and publish).
 	Publisher *Publisher
+	// Mapper checks and runs a mapping the Operator wrote (M2, M3); one is made
+	// on first use when nil.
+	Mapper *jsonmapper.Mapper
+	// Sample asks a peer for one record of a pack, as a sync does (M3). Nil
+	// means no live sample can be taken.
+	Sample SampleFunc
 }
 
 func (s *Service) now() time.Time {
@@ -123,6 +144,18 @@ type PreviewView struct {
 	AgeGatedDomains  []string `json:"ageGatedDomains"`
 	OperatingProfile []string `json:"operatingProfile"`
 	OwnSchemas       []string `json:"ownSchemas"`
+	// Connection is what already stands between this exchange and that one.
+	Connection ConnectionView `json:"connection"`
+}
+
+// ConnectionView is the relationship with an exchange, as the console needs it
+// to offer only packs not yet granted or asked for (Q2).
+type ConnectionView struct {
+	// Status is active or suspended when it grants us packs, else none.
+	Status           string   `json:"status"`
+	GrantedPacks     []string `json:"grantedPacks"`
+	PendingRequestID string   `json:"pendingRequestId,omitempty"`
+	PendingPacks     []string `json:"pendingPacks"`
 }
 
 // RequestView is a HandshakeRequest.
@@ -249,6 +282,9 @@ func (s *Service) Preview(ctx context.Context, domain string) (PreviewView, erro
 		OperatingProfile: stringsOf(p.Descriptor["operatingProfile"]),
 		OwnSchemas:       []string{},
 	}
+	if v.Connection, err = s.connection(ctx, p.NetworkID()); err != nil {
+		return PreviewView{}, err
+	}
 	v.Operator, _ = operator["name"].(string)
 	for _, sc := range schemas {
 		v.OwnSchemas = append(v.OwnSchemas, sc.PackURL(s.ExchangeID))
@@ -264,6 +300,9 @@ func (s *Service) Connect(ctx context.Context, actor, peerID string, packs []str
 	packs = sorted(packs)
 	if len(packs) == 0 {
 		return RequestView{}, badRequest(errors.New("name the packs to ask for"))
+	}
+	if err := s.checkRelationship(ctx, peerID, packs); err != nil {
+		return RequestView{}, err
 	}
 	p, err := s.Fetcher.Fetch(ctx, peerID)
 	if err != nil {
@@ -282,25 +321,11 @@ func (s *Service) Connect(ctx context.Context, actor, peerID string, packs []str
 	if err != nil {
 		return RequestView{}, err
 	}
-	ours := map[string]bool{}
-	for _, sc := range schemas {
-		ours[sc.PackURL(s.ExchangeID)] = true
-	}
-	if err := checkMappings(mappings, packs, ours); err != nil {
-		return RequestView{}, badRequest(err)
-	}
-	if err := checkSourcePacks(p, packs, mappings, schemas); err != nil {
-		return RequestView{}, badRequest(err)
-	}
-	pending, err := s.Registry.Search(ctx, entityRequest, map[string]any{
-		"peer": eq(peerID), "direction": eq(outgoing), "state": eq(statePending)})
-	if err != nil {
+	if err := s.checkRequestMappings(ctx, p, packs, mappings, schemas); err != nil {
 		return RequestView{}, err
 	}
-	for _, r := range pending {
-		if !s.expired(r) {
-			return RequestView{}, conflict("a request to %s is already pending", peerID)
-		}
+	if mappings, err = s.storeContents(peerID, mappings); err != nil {
+		return RequestView{}, err
 	}
 	now := s.now()
 	msg := Message{Type: typeRequest, RequestID: uuid.NewString(), From: s.ExchangeID, To: peerID,
@@ -392,7 +417,8 @@ func (s *Service) Approve(ctx context.Context, actor, requestID string, packs []
 	before := s.statusOf(ctx, peerID)
 	entry, err := s.filePeer(ctx, p)
 	if err == nil {
-		err = s.admit(ctx, entry, directionRequester, granted, p.Revision())
+		heldPacks, _ := grantedIn(entry, directionRequester)
+		err = s.admit(ctx, entry, directionRequester, union(heldPacks, granted), p.Revision())
 	}
 	if err != nil {
 		s.record(ctx, event{exchange: peerID, requestID: requestID, action: "approve", actor: actor, before: before, packs: granted, err: err})
@@ -447,6 +473,9 @@ func (s *Service) Resend(ctx context.Context, actor, requestID string) (RequestV
 	case r["direction"] == incoming && (r["state"] == stateGranted || r["state"] == stateDenied):
 		doc, _ = r["answer"].(string)
 		path = PathAccepted
+	case r["direction"] == outgoing && r["state"] == stateWithdrawn:
+		doc, _ = r["answer"].(string)
+		path = PathWithdrawn
 	default:
 		return RequestView{}, conflict("request %s has nothing to send", requestID)
 	}
@@ -521,7 +550,13 @@ func (s *Service) SetMappings(ctx context.Context, actor, id string, mappings []
 	if err := checkSourcePacks(p, packs, mappings, schemas); err != nil {
 		return ExchangeView{}, badRequest(err)
 	}
-	err = s.saveMappings(ctx, id, mappings)
+	if err := s.checkContents(ctx, mappings); err != nil {
+		return ExchangeView{}, err
+	}
+	mappings, err = s.storeContents(id, mappings)
+	if err == nil {
+		err = s.saveMappings(ctx, id, mappings)
+	}
 	status, _ := e["status"].(string)
 	s.record(ctx, event{exchange: id, action: "mappings", actor: actor, before: status, after: status, packs: packs, err: err})
 	if err != nil {
@@ -633,7 +668,7 @@ func (s *Service) ReceiveAccepted(ctx context.Context, body []byte) error {
 		return nil // already applied
 	}
 	if r["state"] != statePending {
-		return conflict("request %s is %v", m.RequestID, r["state"])
+		return notPending("request %s is %v", m.RequestID, r["state"])
 	}
 	if s.expired(r) {
 		return fail(http.StatusGone, "EXPIRED", "request %s has expired", m.RequestID)
@@ -657,10 +692,12 @@ func (s *Service) ReceiveAccepted(ctx context.Context, body []byte) error {
 	before := s.statusOf(ctx, m.From)
 	entry, err := s.filePeer(ctx, p)
 	if err == nil {
-		err = s.admit(ctx, entry, directionSource, granted, p.Revision())
-	}
-	if err == nil {
-		err = s.saveMappings(ctx, m.From, mappingsOf(r["mappings"]))
+		// Packs already granted, and their mappings, stay as they are.
+		heldPacks, heldMaps := grantedIn(entry, directionSource)
+		err = s.admit(ctx, entry, directionSource, union(heldPacks, granted), p.Revision())
+		if err == nil {
+			err = s.saveMappings(ctx, m.From, mergeMappings(heldMaps, mappingsOf(r["mappings"])))
+		}
 	}
 	if err != nil {
 		s.record(ctx, event{exchange: m.From, requestID: m.RequestID, action: "accepted_received", actor: ActorPeer, before: before, packs: granted, err: err})
@@ -692,7 +729,7 @@ func (s *Service) received(ctx context.Context, body []byte, wantType string) (m
 	if m.From == s.ExchangeID {
 		return nil, Message{}, nil, badRequest(errors.New("message claims to come from this exchange"))
 	}
-	if !s.now().Before(m.ExpiresAt) {
+	if !m.ExpiresAt.IsZero() && !s.now().Before(m.ExpiresAt) {
 		return nil, Message{}, nil, fail(http.StatusGone, "EXPIRED", "message expired at %s", formatUTC(m.ExpiresAt))
 	}
 	p, err := s.Fetcher.Fetch(ctx, m.From)
@@ -751,7 +788,7 @@ func (s *Service) pendingIncoming(ctx context.Context, requestID string) (Record
 		_ = s.Registry.Update(ctx, entityRequest, r)
 	}
 	if r["state"] != statePending {
-		return nil, conflict("request %s is %v", requestID, r["state"])
+		return nil, notPending("request %s is %v", requestID, r["state"])
 	}
 	return r, nil
 }

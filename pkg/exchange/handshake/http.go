@@ -36,6 +36,12 @@ func detached(r *http.Request) (*http.Request, context.CancelFunc) {
 	return r.WithContext(ctx), cancel
 }
 
+// NewSampler builds the function that takes a live sample record from a peer
+// (the signed discover the sync sends, limit 1). It is set by the Adapter's
+// main: the crawler that holds that code imports core/module, which imports
+// this package. Left nil, a mapping can be tried only on a pasted sample.
+var NewSampler func(ctx context.Context, exchangeID string, keys Keys, timeout time.Duration) (SampleFunc, error)
+
 // NewOperatorHandler serves the Operator APIs under the module's path
 // (/exchange/v1/operator/), behind the Operator token check.
 func NewOperatorHandler(ctx context.Context, mgr handler.PluginManager, cfg *handler.Config, _ string) (http.Handler, error) {
@@ -48,6 +54,11 @@ func NewOperatorHandler(ctx context.Context, mgr handler.PluginManager, cfg *han
 		return nil, err
 	}
 	svc.Publisher = newPublisher(cfg.Settings)
+	if NewSampler != nil {
+		if svc.Sample, err = NewSampler(ctx, cfg.SubscriberID, svc.Keys, 15*time.Second); err != nil {
+			return nil, err
+		}
+	}
 	return auth.Middleware(OperatorRoutes(svc, cfg.BasePath)), nil
 }
 
@@ -127,6 +138,29 @@ func OperatorRoutes(svc *Service, base string) http.Handler {
 		}
 		return ok(svc.SetMappings(r.Context(), Actor(r.Context()), r.PathValue("id"), in.Mappings))
 	})
+	route("GET /exchanges/{id}/mapping", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		return ok(svc.Mapping(r.Context(), r.PathValue("id"), r.URL.Query().Get("schemaPack")))
+	})
+	route("POST /mappings/check", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		var in struct {
+			Content string `json:"content"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			return nil, 0, err
+		}
+		return ok(svc.CheckMapping(r.Context(), in.Content))
+	})
+	route("POST /mappings/test", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		var in TestInput
+		if err := readJSON(r, &in); err != nil {
+			return nil, 0, err
+		}
+		in.ExchangeID, in.SchemaPack, in.MapTo = strings.TrimSpace(in.ExchangeID), strings.TrimSpace(in.SchemaPack), strings.TrimSpace(in.MapTo)
+		return ok(svc.TestMapping(r.Context(), in))
+	})
+	route("GET /schemas", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		return ok(svc.Schema(r.Context(), strings.TrimSpace(r.URL.Query().Get("pack"))))
+	})
 	route("DELETE /exchanges/{id}", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
 		n, err := svc.Remove(r.Context(), Actor(r.Context()), r.PathValue("id"))
 		return map[string]any{"status": statusAbsent, "deleted": n}, http.StatusOK, err
@@ -150,6 +184,18 @@ func OperatorRoutes(svc *Service, base string) http.Handler {
 	})
 	route("POST /requests/{requestId}/reject", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
 		return ok(svc.Reject(r.Context(), Actor(r.Context()), r.PathValue("requestId")))
+	})
+	route("PUT /requests/{requestId}/mappings", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		var in struct {
+			Mappings []Mapping `json:"mappings"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			return nil, 0, err
+		}
+		return ok(svc.SetRequestMappings(r.Context(), Actor(r.Context()), r.PathValue("requestId"), in.Mappings))
+	})
+	route("POST /requests/{requestId}/withdraw", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		return ok(svc.Withdraw(r.Context(), Actor(r.Context()), r.PathValue("requestId")))
 	})
 	route("POST /requests/{requestId}/resend", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
 		return ok(svc.Resend(r.Context(), Actor(r.Context()), r.PathValue("requestId")))
@@ -197,6 +243,7 @@ func HandshakeRoutes(svc *Service, base string) http.Handler {
 	}
 	receive("/request", svc.ReceiveRequest)
 	receive("/accepted", svc.ReceiveAccepted)
+	receive("/withdrawn", svc.ReceiveWithdrawn)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, notFound("not found"))
 	})
@@ -364,5 +411,12 @@ func writeError(w http.ResponseWriter, err error) {
 	if !errors.As(err, &e) {
 		e = &Error{Status: http.StatusInternalServerError, Code: "INTERNAL", Message: err.Error()}
 	}
-	writeJSON(w, e.Status, map[string]string{"error": e.Code, "message": e.Message})
+	body := map[string]any{"error": e.Code, "message": e.Message}
+	if len(e.Problems) > 0 {
+		body["errors"] = e.Problems
+	}
+	if len(e.Packs) > 0 {
+		body["packs"] = e.Packs
+	}
+	writeJSON(w, e.Status, body)
 }

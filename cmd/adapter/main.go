@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/beckn-one/beckn-onix/core/module"
 	"github.com/beckn-one/beckn-onix/core/module/handler"
+	"github.com/beckn-one/beckn-onix/pkg/exchange/handshake"
 	"github.com/beckn-one/beckn-onix/pkg/log"
 	"github.com/beckn-one/beckn-onix/pkg/plugin"
 	"github.com/beckn-one/beckn-onix/pkg/plugin/definition"
@@ -357,4 +359,18 @@ func addParentIdCtx(ctx context.Context, config *Config) context.Context {
 		log.Warnf(ctx, "Failed to find parent ID in config; add role and subscriber_id to the handler config")
 	}
 	return ctx
+}
+
+// The Operator APIs take a live sample record through the crawler's signed
+// discover. Set here, in main.go, because the image builds this file alone
+// (Dockerfile: go build cmd/adapter/main.go); handshake cannot import the
+// crawler itself (catalogcrawler imports core/module, which imports handshake).
+func init() {
+	handshake.NewSampler = func(ctx context.Context, exchangeID string, keys handshake.Keys, timeout time.Duration) (handshake.SampleFunc, error) {
+		s, err := catalogcrawler.NewSampler(ctx, exchangeID, keys, timeout, slog.New(log.NewSlogHandler()))
+		if err != nil {
+			return nil, err
+		}
+		return s.Sample, nil
+	}
 }

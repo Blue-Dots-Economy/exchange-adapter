@@ -329,12 +329,20 @@ func (m *Mapper) Verify(ctx context.Context, mappingRef string, input any) error
 		return nil
 	}
 
+	return m.verifyChecks(ctx, mappingRef, entry.checks, input)
+}
+
+// verifyChecks runs compiled preconditions over input, in order.
+func (m *Mapper) verifyChecks(ctx context.Context, mappingRef string, checks []*compiledRequirement, input any) error {
+	if len(checks) == 0 {
+		return nil
+	}
 	document, err := marshalInput(input)
 	if err != nil {
 		return fmt.Errorf("jsonmapper: mapping %q: %w", mappingRef, err)
 	}
 
-	for _, precondition := range entry.checks {
+	for _, precondition := range checks {
 		if precondition.err != nil {
 			return precondition.err
 		}
@@ -491,6 +499,12 @@ func (m *Mapper) fetchAndCompile(ctx context.Context, mappingRef string) (
 	if err != nil {
 		return nil, nil, err
 	}
+	return m.compileBody(ctx, mappingRef, body)
+}
+
+// compileBody parses and compiles a mapping's bytes, however they were obtained.
+func (m *Mapper) compileBody(ctx context.Context, mappingRef string, body []byte) (
+	map[definition.Direction]*compiledMapping, []*compiledRequirement, error) {
 	file, err := parseMapping(body)
 	if err != nil {
 		return nil, nil, fmt.Errorf("jsonmapper: mapping %q: %w", mappingRef, err)

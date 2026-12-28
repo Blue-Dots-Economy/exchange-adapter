@@ -134,8 +134,9 @@ type fakeSignals struct {
 	mu       sync.Mutex
 	purged   []string
 	gated    bool
-	schemas  []string        // item types in network bluedots, domain jobs
-	unserved map[string]bool // item types signals does not serve
+	schemas  []string                  // item types in network bluedots, domain jobs
+	unserved map[string]bool           // item types signals does not serve
+	body     map[string]map[string]any // the schema document of an item type; default {"title": <type>}
 }
 
 func (f *fakeSignals) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -145,8 +146,12 @@ func (f *fakeSignals) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		body := []any{map[string]any{"kind": "network_config", "network": "bluedots",
 			"schema": map[string]any{"domains": []any{map[string]any{"id": "jobs", "guardian_consent_required": f.gated}}}}}
 		for _, t := range f.schemas {
+			doc := map[string]any{"title": t}
+			if b, ok := f.body[t]; ok {
+				doc = b
+			}
 			body = append(body, map[string]any{"kind": "domain_item_schema", "network": "bluedots", "domain": "jobs",
-				"item_type": t, "schema": map[string]any{"title": t}, "served": !f.unserved[t]})
+				"item_type": t, "schema": doc, "served": !f.unserved[t]})
 		}
 		_ = json.NewEncoder(w).Encode(body)
 		return

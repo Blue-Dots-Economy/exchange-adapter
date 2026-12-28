@@ -16,7 +16,7 @@
         "requestId": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
         "peer": { "$ref": "#/definitions/ParticipantId" },
         "direction": { "type": "string", "enum": ["incoming", "outgoing"] },
-        "state": { "type": "string", "enum": ["pending", "granted", "denied", "expired"] },
+        "state": { "type": "string", "enum": ["pending", "granted", "denied", "expired", "withdrawn"] },
         "schemaPacks": { "description": "Packs asked for.", "type": "array", "items": { "type": "string", "maxLength": 2000 } },
         "grantedPacks": { "description": "Packs granted; empty until granted.", "type": "array", "items": { "type": "string", "maxLength": 2000 } },
         "mappings": {
@@ -27,7 +27,7 @@
         "issuedAt": { "type": "string" },
         "expiresAt": { "type": "string" },
         "document": { "description": "The signed request, as JSON text: sent (outgoing) or received (incoming).", "type": "string" },
-        "answer": { "description": "incoming only: the signed answer sent, as JSON text.", "type": "string" },
+        "answer": { "description": "The signed message sent about this request, as JSON text: the answer (incoming), or the withdrawal (outgoing, withdrawn).", "type": "string" },
         "deliveredAt": { "type": "string" },
         "deliveryError": { "type": "string" }
       }

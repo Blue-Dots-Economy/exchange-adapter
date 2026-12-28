@@ -35,6 +35,10 @@ type Mapping struct {
 	SchemaPack string `json:"schemaPack"`
 	MapTo      string `json:"mapTo"`
 	Mapping    string `json:"mapping,omitempty"`
+	// Content is a mapping written in the console, in place of Mapping. It is
+	// checked and saved as a file, and Mapping becomes its URL (M1, M4); it is
+	// never stored with the agreement.
+	Content string `json:"content,omitempty"`
 }
 
 func (m Mapping) record() Record {
@@ -271,7 +275,10 @@ func (s *Service) admit(ctx context.Context, entry Record, direction string, pac
 	roles[direction] = role
 	updated := copyRecord(entry)
 	updated["federationRole"] = roles
-	updated["status"] = statusActive
+	// Packs added to an agreement that stands do not lift a suspension.
+	if !(entry["status"] == statusSuspended && len(stringsOf(held["schemaPacks"])) > 0) {
+		updated["status"] = statusActive
+	}
 	if err := s.Registry.Update(ctx, entityParticipant, updated); err != nil {
 		return err
 	}

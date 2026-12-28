@@ -38,10 +38,22 @@ server {
         add_header Cache-Control "no-cache";
     }
 
-    # Mapping files the Operator places in deploy/exchange/mappings/<exchangeId>/.
+    # Mapping files. The ones the Operator saves in the console are written by
+    # the Adapter into the published volume, as mappings/<peer>/<file> (R2.10
+    # M4), so they are served first. The ones placed by hand in
+    # deploy/exchange/mappings/<exchangeId>/ are served when the volume has
+    # none of that name.
     location /mappings/ {
-        alias /srv/mappings/;
-        types { application/yaml yaml; }
+        root /srv/pub;
+        try_files $uri @placed_mappings;
+        types { application/yaml yaml; application/json json; }
+        default_type application/octet-stream;
+        add_header Cache-Control "no-cache";
+    }
+    location @placed_mappings {
+        rewrite ^/mappings/(.*)$ /$1 break;
+        root /srv/mappings;
+        types { application/yaml yaml; application/json json; }
         default_type application/octet-stream;
         add_header Cache-Control "no-cache";
     }
@@ -90,8 +102,8 @@ server {
         include /etc/nginx/federation/headers.inc;
     }
 
-    # Handshake messages from other exchanges (R2.10): a signed request, and
-    # the signed answer to one this exchange sent. The Operator APIs are not
+    # Handshake messages from other exchanges (R2.10): a signed request, the
+    # signed answer to one this exchange sent, and a signed withdrawal. The Operator APIs are not
     # here; they stay internal.
     location = /exchange/v1/handshake/request {
         limit_except POST { deny all; }
@@ -103,6 +115,12 @@ server {
         limit_except POST { deny all; }
         client_max_body_size 1m;
         proxy_pass http://${ADAPTER_UPSTREAM}/exchange/v1/handshake/accepted;
+        include /etc/nginx/federation/headers.inc;
+    }
+    location = /exchange/v1/handshake/withdrawn {
+        limit_except POST { deny all; }
+        client_max_body_size 1m;
+        proxy_pass http://${ADAPTER_UPSTREAM}/exchange/v1/handshake/withdrawn;
         include /etc/nginx/federation/headers.inc;
     }
 

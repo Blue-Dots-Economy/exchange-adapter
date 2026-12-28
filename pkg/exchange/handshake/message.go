@@ -7,8 +7,9 @@ import (
 
 // Message types: a taker's request, and the giver's answer to it.
 const (
-	typeRequest = "request"
-	typeGrant   = "grant"
+	typeRequest   = "request"
+	typeGrant     = "grant"
+	typeWithdrawn = "withdrawn" // the taker withdraws a request still pending
 
 	decisionGranted = "granted"
 	decisionDenied  = "denied"
@@ -33,15 +34,18 @@ func (m Message) document() map[string]any {
 		packs = append(packs, p)
 	}
 	doc := map[string]any{
-		"version":     messageVersion,
-		"type":        m.Type,
-		"requestId":   m.RequestID,
-		"from":        m.From,
-		"to":          m.To,
-		"schemaPacks": packs,
-		"issuedAt":    formatUTC(m.IssuedAt),
-		"expiresAt":   formatUTC(m.ExpiresAt),
+		"version":   messageVersion,
+		"type":      m.Type,
+		"requestId": m.RequestID,
+		"from":      m.From,
+		"to":        m.To,
+		"issuedAt":  formatUTC(m.IssuedAt),
 	}
+	if m.Type == typeWithdrawn {
+		return doc // names the request only: no packs, no expiry
+	}
+	doc["schemaPacks"] = packs
+	doc["expiresAt"] = formatUTC(m.ExpiresAt)
 	if m.Type == typeGrant {
 		doc["decision"] = m.Decision
 	}
@@ -68,16 +72,17 @@ func parseMessage(doc map[string]any, wantType string, now time.Time) (Message, 
 	if !networkIDPattern.MatchString(m.From) || !networkIDPattern.MatchString(m.To) {
 		return m, fmt.Errorf("from and to must be exchange ids")
 	}
-	packs, err := ValidateSchemaPacks(doc["schemaPacks"])
-	if err != nil {
-		return m, err
-	}
-	m.SchemaPacks = packs
+	var err error
 	if m.IssuedAt, err = parseUTC(doc["issuedAt"]); err != nil {
 		return m, err
 	}
-	if m.ExpiresAt, err = parseUTC(doc["expiresAt"]); err != nil {
-		return m, err
+	if wantType != typeWithdrawn {
+		if m.SchemaPacks, err = ValidateSchemaPacks(doc["schemaPacks"]); err != nil {
+			return m, err
+		}
+		if m.ExpiresAt, err = parseUTC(doc["expiresAt"]); err != nil {
+			return m, err
+		}
 	}
 	if m.IssuedAt.Sub(now) > maxClockSkew {
 		return m, fmt.Errorf("issuedAt %s is in the future", formatUTC(m.IssuedAt))
