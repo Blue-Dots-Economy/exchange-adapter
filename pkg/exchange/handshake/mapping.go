@@ -218,7 +218,25 @@ func (s *Service) Mapping(ctx context.Context, id, pack string) (MappingView, er
 		return MappingView{}, err
 	}
 	src := asRecord(asRecord(e["federationRole"])[directionSource])
-	for _, m := range mappingsOf(src["schemaMappings"]) {
+	return s.mappingView(ctx, mappingsOf(src["schemaMappings"]), id, pack)
+}
+
+// RequestMapping returns the content of the mapping saved on a request for one pack.
+func (s *Service) RequestMapping(ctx context.Context, requestID, pack string) (MappingView, error) {
+	if pack == "" {
+		return MappingView{}, badRequest(errors.New("name the schemaPack"))
+	}
+	r, err := s.request(ctx, requestID)
+	if err != nil {
+		return MappingView{}, err
+	}
+	return s.mappingView(ctx, mappingsOf(r["mappings"]), "request "+requestID, pack)
+}
+
+// mappingView reads the mapping a list holds for one pack; owner names the
+// holder in the not-found message.
+func (s *Service) mappingView(ctx context.Context, list []Mapping, owner, pack string) (MappingView, error) {
+	for _, m := range list {
 		if m.SchemaPack != pack || m.Mapping == "" {
 			continue
 		}
@@ -229,7 +247,7 @@ func (s *Service) Mapping(ctx context.Context, id, pack string) (MappingView, er
 		return MappingView{SchemaPack: pack, MapTo: m.MapTo, URL: m.Mapping,
 			Format: jsonmapper.FormatOf(body), Content: string(body)}, nil
 	}
-	return MappingView{}, notFound("%s has no mapping for %s", id, pack)
+	return MappingView{}, notFound("%s has no mapping for %s", owner, pack)
 }
 
 // readMapping reads a mapping's bytes: from the published volume when the URL

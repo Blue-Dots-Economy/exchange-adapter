@@ -225,6 +225,45 @@ func TestSetRequestMappingsSavesContent(t *testing.T) {
 	}
 }
 
+func TestRequestMapping(t *testing.T) {
+	w := newWorld(t)
+	publisherOf(t, w.a)
+	ctx := context.Background()
+	out := connect(t, w)
+	bPack, aPack := jobPack("b.test"), jobPack("a.test")
+	if _, err := w.a.svc.RequestMapping(ctx, out.RequestID, ""); statusOf(err) != http.StatusBadRequest {
+		t.Fatalf("no pack: %v", err)
+	}
+	if _, err := w.a.svc.RequestMapping(ctx, "nope", bPack); statusOf(err) != http.StatusNotFound {
+		t.Fatalf("unknown request: %v", err)
+	}
+	if _, err := w.a.svc.RequestMapping(ctx, "11111111-1111-4111-8111-111111111111", bPack); statusOf(err) != http.StatusNotFound {
+		t.Fatalf("absent request: %v", err)
+	}
+	// Saved content is read back from the volume.
+	if _, err := w.a.svc.SetRequestMappings(ctx, "alice", out.RequestID,
+		[]Mapping{{SchemaPack: bPack, MapTo: aPack, Content: goodYAML}}); err != nil {
+		t.Fatal(err)
+	}
+	mv, err := w.a.svc.RequestMapping(ctx, out.RequestID, bPack)
+	if err != nil || mv.Content != goodYAML || mv.Format != "yaml" || mv.MapTo != aPack ||
+		!strings.HasPrefix(mv.URL, "https://a.test/mappings/b.test/") {
+		t.Fatalf("read back: %+v %v", mv, err)
+	}
+	if _, err := w.a.svc.RequestMapping(ctx, out.RequestID, profilePack("b.test")); statusOf(err) != http.StatusNotFound {
+		t.Fatalf("no mapping for the pack: %v", err)
+	}
+	// A mapping at a URL that cannot be fetched.
+	if _, err := w.a.svc.SetRequestMappings(ctx, "alice", out.RequestID,
+		[]Mapping{{SchemaPack: bPack, MapTo: aPack, Mapping: "https://c.test/m.yaml"}}); err != nil {
+		t.Fatal(err)
+	}
+	w.rt.down["c.test"] = true
+	if _, err := w.a.svc.RequestMapping(ctx, out.RequestID, bPack); statusOf(err) != http.StatusBadGateway {
+		t.Fatalf("unreachable: %v", err)
+	}
+}
+
 func TestSetRequestMappingsPendingOnly(t *testing.T) {
 	w := newWorld(t)
 	ctx := context.Background()

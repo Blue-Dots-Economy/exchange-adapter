@@ -141,6 +141,9 @@ func OperatorRoutes(svc *Service, base string) http.Handler {
 	route("GET /exchanges/{id}/mapping", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
 		return ok(svc.Mapping(r.Context(), r.PathValue("id"), r.URL.Query().Get("schemaPack")))
 	})
+	route("GET /requests/{requestId}/mapping", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		return ok(svc.RequestMapping(r.Context(), r.PathValue("requestId"), r.URL.Query().Get("schemaPack")))
+	})
 	route("POST /mappings/check", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
 		var in struct {
 			Content string `json:"content"`

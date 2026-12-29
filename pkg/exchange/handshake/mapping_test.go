@@ -498,6 +498,7 @@ func TestMappingRoutes(t *testing.T) {
 		{"GET", "/schemas?pack=" + aPack, ""},
 		{"GET", "/exchanges/b.test/mapping?schemaPack=" + bPack, ""},
 		{"PUT", "/exchanges/b.test/mappings", `{"mappings":[]}`},
+		{"GET", "/requests/11111111-1111-4111-8111-111111111111/mapping?schemaPack=" + bPack, ""},
 	}
 	otherClient := m.token(t, func(tok jwt.Token) { _ = tok.Set("azp", "signals-ui") })
 	userToken := m.token(t, func(tok jwt.Token) { _ = tok.Set("azp", "aggregator-portal") })
