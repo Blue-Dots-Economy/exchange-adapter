@@ -46,6 +46,7 @@ curl -s localhost:8092/health     # "service":"bluedots-exchange-adapter"
 | `exchange-registry` | `8094` / `8095` | Sunbird RC v2.1.0, database `registry` in its stack's Postgres; schemas in `deploy/exchange/registry/schemas/` |
 | `exchange-vault` | `8200` / `8201` | Vault in dev mode (in memory); root token `exchange-local-root` |
 | `exchange-vault-init`, `exchange-keygen`, `exchange-certs`, `exchange-registry-dbinit` | - | One-shot: AppRoles, keyset, the shared CA and this exchange's certificate, registry database |
+| `exchange-init` (`exchange-a-init` / `exchange-b-init`) | - | One-shot, first start: registers this exchange and publishes it (revision 1), then exits. Later starts find the published descriptor and change nothing |
 | `exchange-handshake` | - | `handshake.py`, run on demand (Handshake) |
 | `exchange-stub-upstream` | - | Receives the purge unless pointed at signals-search; returns 200 |
 
@@ -78,9 +79,11 @@ approves a request before any data flows, and every change is recorded
 as a `HandshakeEvent` in the registry.
 
 `register` and `publish` (this exchange's own registry entry and published
-documents) are the **Publish** action on the same pages; the Adapter writes the
-files the front door serves. `handshake.py` keeps the Release 1 commands for
-recovery. It is OpenAgriNet's federation tool, copied with
+documents) are done at first start by the `exchange-init` container, so a new
+install is ready for a handshake with no Operator step. Publishing again (a new
+item schema, another projection TTL) is the **Publish** button on the same
+pages; the Adapter writes the files the front door serves. `handshake.py` keeps
+the Release 1 commands for recovery. It is OpenAgriNet's federation tool, copied with
 its user-facing names made configurable, plus Blue Dots commands
 (`deploy/exchange/federation/`; origin and changes in `SOURCE`). Run it as the
 exchange it acts for:
@@ -93,8 +96,9 @@ docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
 
 | Command | What it does |
 |---|---|
-| `register` | Recovery; the console's **Publish** does this the first time. Creates our own registry entry from the Vault keyset, and one schema pack per item schema signals serves. Create only; re-run after signals adds an item schema. |
-| `publish` | Recovery; use the console's **Publish**. Signs and writes our documents: `/.well-known/exchange`, `jwks.json`, `schema-packs.json`, and each item schema under `/schemas/`. Re-run after any change to our entry or to signals' item schemas. |
+| `init` | What `exchange-init` runs: `register`, then `publish` once. When a descriptor is already published it prints `<exchange id> is already published at revision <n>; nothing to do`, so a restart never raises the revision. The projection TTL is `EXCHANGE_PROJECTION_TTL` (default 7200) |
+| `register` | Recovery; `exchange-init` does this at first start. Creates our own registry entry from the Vault keyset (signing key, and the X25519 encryption key when the keyset has one), and one schema pack per item schema signals serves. Create only; re-run after signals adds an item schema. |
+| `publish` | Recovery; use the console's **Publish**. Signs and writes our documents: `/.well-known/exchange`, `jwks.json` (signing key and the `use: enc` key), `schema-packs.json`, and each item schema under `/schemas/`. Re-run after any change to our entry or to signals' item schemas. |
 | `verify --network-id <id>` | Fetches a peer's documents and checks their signature. Changes nothing. |
 | `purge --network-id <id>` | Deletes the records copied from a peer again, after a suspend or remove whose purge failed |
 | `admit`, `suspend`, `remove`, `list`, `refresh` | Release 1 commands, kept for recovery. Use the aggregator console instead; do not mix both on one peer. `suspend` here withdraws one direction and leaves the peer `inactive`, which the console cannot resume |
@@ -103,7 +107,7 @@ Connect A and B:
 
 | Step | Where |
 |---|---|
-| 1 | A's and B's aggregator console, **Exchange** → **This exchange**: **Publish** |
+| 1 | Nothing to run: `exchange-init` registered and published each exchange at first start. Check `docker logs exchange-a-init` (B: `exchange-b-init`), and that **Exchange** → **This exchange** shows Published, revision 1 |
 | 2 | Check `https://<exchange id>/.well-known/exchange` answers on each front door |
 | 3 | A's aggregator console, **Exchange** → **Connect**: `exchange-b.local`, B's packs and mappings, **Send request** |
 | 4 | B's aggregator console, **Exchange** → **Requests**: **Approve** |
@@ -125,12 +129,17 @@ sets the row of one no longer served `inactive`.
 |---|---|
 | `/schemas/<network>/<domain>/<item_type>/attributes.yaml` | The item's JSON Schema; this URL is the schema pack |
 | `/schemas/<network>/<domain>/<item_type>/context.jsonld` | The pack's name in agreements and in a discover's `schemaContext` |
-| `/mappings/...` | Files in `deploy/exchange/mappings/<exchangeId>/` |
+| `/mappings/<peer>/<file>` | Mappings saved in the console (written by the Adapter into the published volume, served first), else files placed in `deploy/exchange/mappings/<exchangeId>/` |
 
 When a peer's schema differs from ours, the receiving exchange's Operator writes
-a JSONata mapping file (the `jsonmapper` format) from the peer's schema to ours,
-places it in `deploy/exchange/mappings/<exchangeId>/`, and records it when
-admitting the peer as a source:
+the mapping (JSONata, the `jsonmapper` format) from the peer's schema to ours in
+the console's mapping editor ([OPERATOR-CONSOLE.md](OPERATOR-CONSOLE.md)): Check
+compiles it, Test runs it on one record, and saving writes the text on our front
+door as a new file `mappings/<peer>/<item type>-<UTC time>.<yaml|json>` and
+records its URL in the agreement. No file is placed by hand and no restart is
+needed. For recovery, the Release 1 route is to place a file in
+`deploy/exchange/mappings/<exchangeId>/` and record its URL when admitting the
+peer as a source:
 
 ```sh
 admit --network-id exchange-b.local --direction source --schema-packs all \
@@ -169,10 +178,11 @@ sync applies the mapping (Sync, below), and stores the copy with the target pack
 
 | Step | Action |
 |---|---|
-| 1 | The source exchange serves the new item type (e.g. `job_posting_2.0`) and runs `publish`: the new pack is advertised, the old one is no longer |
-| 2 | Each exchange copying from it runs `refresh` (it lists packs it holds that are no longer published), writes a mapping to its own item type, and admits again with `--schema-packs <new pack> --map <new pack> <our pack> <mapping>` |
+| 1 | The source exchange serves the new item type (e.g. `job_posting_2.0`) and presses **Publish** in its console: the new pack is advertised, the old one is no longer |
+| 2 | Each exchange copying from it opens **Connect** → **Check**, ticks the new pack, chooses **Our schema** and writes the mapping in the editor (Check, Test on a sample record), then **Send request**; the source's network admin approves. **Edit** under the exchange's **Data flow** changes a mapping later |
 | 3 | Copies held under the old pack expire at `projectionTtl` or are deleted by the next complete sync; records the source still holds under its old item type are not served or shared (R1.9 Q57) |
 
+The scripts remain for recovery (R2.10 D11): `publish`, `refresh` (it lists packs held that are no longer published) and `admit --schema-packs <new pack> --map <new pack> <our pack> <mapping URL>`. Do not mix both routes on one peer.
 The purge calls `DELETE /v1/exchanges/<id>/records` on signals-search with the
 Adapter's Keycloak token (client `exchange-adapter`; see Adapter service auth).
 It goes to the stack's stub unless `EXCHANGE_SIGNALS_SEARCH_URL` is set when the
@@ -262,7 +272,7 @@ No API key and no instance HMAC.
 |---|---|
 | Sync (`/v2/discover`), publish and purge on signals-search | `Authorization: Bearer <token>` |
 | Peer route and update-status on signals-dpg | `Authorization: Bearer <token>` |
-| Action entry forwarding a user's perform to signals-dpg | `x-exchange-service-token: Bearer <token>`; the user's own headers are passed unchanged |
+| Action entry forwarding a user's perform or update-status to signals-dpg | `x-exchange-service-token: Bearer <token>`; the user's own headers are passed unchanged |
 
 | Setting | Where | Value locally |
 |---|---|---|
@@ -296,8 +306,9 @@ not answer, the copy row stays `requested` and the app shows "Pending".
 ### Local API front
 
 `exchange-api-front` (nginx, `edge/api-front.conf.template`) stands in for the
-API host's ingress on a local stack: the two perform paths go to the Adapter, the
-rest to signals-api; preflights go to signals-api. The web app's API URL points
+API host's ingress on a local stack: the perform paths (`/api/v1/action/perform`,
+`/perform/bulk`) and `/api/v1/action/update-status` go to the Adapter, the rest
+to signals-api; preflights go to signals-api. The web app's API URL points
 at it (signals-dpg `local-setup/ui-config.a.js` and `ui-config.b.js`).
 
 | Stack | Front | Web app config |
@@ -307,6 +318,119 @@ at it (signals-dpg `local-setup/ui-config.a.js` and `ui-config.b.js`).
 
 signals-api also needs `EXCHANGE_ACTIONS_ENABLED=true`; until then an action on
 a copy is refused `EXCHANGE_ACTIONS_DISABLED`.
+
+## Consent, status and contact between exchanges (R2.4-R2.5)
+
+A user on exchange A applies to (or connects with) a record B holds; B's owner
+answers. Plan and contracts: `docs/plans/R2.4-R2.5-*`. Where the plan and the
+code differ, the code is described here.
+
+### Consent (R2.4)
+
+Each side shows a detailed notice and records the consent of its own user only.
+
+| Side | When | Consent row (`consent_record`) |
+|---|---|---|
+| A, the user who acts | Perform on a copy (apply or connect). The dialog shows the exchange notice; the tick box stays locked until it is read to the end | `action_stage = exchange_initiate`, `action_id` = the copy row, `metadata.exchange` = B's id. Same transaction as the copy row. The local `initiate` row is not written in addition |
+| B, the record owner | Every response to a request from another exchange (any status except `cancelled`, so a reject too). Same notice and read-then-tick | `action_stage = exchange_accept`, `action_id`, `metadata.exchange` = A's id. Same transaction as the status change. The local `accept` row is not written in addition |
+
+- Consent is recorded locally only. Nothing about it is sent to the other
+  exchange, and B's peer route writes no consent row for A's user.
+- Without the tick: `CONSENT_REQUIRED`. With no statement configured for the
+  action type: `CONSENT_VERSION_UNCONFIGURED` (409). Nothing is created or sent in
+  either case.
+- A local action (same exchange) is unchanged.
+
+Config, in the network's consent file (`examples/schemas/blue_dot/consent.json`),
+under `actions.<action type>` (`apply`, `connect`), next to `initiate` and `accept`:
+
+| Key | Content |
+|---|---|
+| `exchange_initiate` | Notice for A's user. `current_version` and `versions[]` |
+| `exchange_accept` | Notice for B's owner. Same shape |
+| `versions[].statement` | The tick-box label (required) |
+| `versions[].title`, `versions[].content` | The full notice (markdown). Given together. When present, the dialog shows it and the tick unlocks after it is read |
+| `__COUNTERPARTY__`, `__EXCHANGE__` | Filled in all three texts: the other side's domain noun, and the other exchange's id |
+
+The notice text in the example file is a draft for legal review. It has no
+retention period, deletion route or grievance contact yet.
+
+### Status, cancel and contact (R2.5)
+
+B's owner responds in signals-dpg B. The Adapters carry the result to A.
+
+| Step | Who | What |
+|---|---|---|
+| 1 | Web app B → Adapter B → signals-dpg B | `POST /api/v1/action/update-status`. signals-dpg stores the status and adds an `exchange` block to the answer |
+| 2 | Adapter B → front door A `/on_status` | Signed, encrypted `on_status`: `action_id`, `action_status`, `update_count`, and the owner's contact only when the status is in `reveals_pii_on_status` (`accepted`, `completed` in `blue_dot`) |
+| 3 | Adapter A → signals-dpg A | The status is written to the copy row (a newer `update_count` only). The contact is stored encrypted |
+| 4 | Adapter A → front door B `/update` | Only the first time A applies a reveal status: A's user's contact, signed and encrypted. B refuses it (`CONTACT_NOT_REVEALED`) unless its row is in a reveal status. B stores it encrypted |
+
+| Case | Behaviour |
+|---|---|
+| Contact before acceptance | Not sent by either side. The contact-details route answers `PII_NOT_REVEALED` while the status does not reveal |
+| Contact after acceptance | Each side sees the other's contact through `GET /api/v1/action/:action_id/contact-details`; every view is audited |
+| A's user withdraws (cancel) | Sent to B at `/cancel` while the request is unanswered. B answers `on_cancel`; A's row changes only on that answer. Once B answered, B refuses it `RECEIVER_ALREADY_ACTED` and A's row does not change. A also refuses at once when it already holds B's answer |
+| Status change on a copy row without the Adapter | `409 EXCHANGE_ACTION_NOT_LOCAL` |
+| Row that does not belong to the peer | `NOT_EXCHANGE_ROW` |
+| Peer not admitted, or no encryption key published | Not sent: `EXCHANGE_NOT_ADMITTED`. A cancel that cannot reach B: `EXCHANGE_UNAVAILABLE`, row unchanged |
+
+The action entry never logs the update-status bodies, which carry contact details. The receiver logs each message it receives at `info` (module `exchangeReceiver`, with a `body` field); in it `message.action` is the encrypted envelope.
+
+### End-to-end encryption between Adapters
+
+Every action message (`confirm`, `on_confirm`, `on_status`, `update`, `cancel`,
+`on_cancel`) carries its `message.action` encrypted to the receiving exchange.
+`context` stays in clear for routing, the signature check and the agreement check,
+and the Beckn signature covers the ciphertext. `message.error` stays in clear (a
+code and a message, no personal data). Front doors, proxies and their logs see
+ciphertext only; only the two Adapters read the payload.
+
+| Item | Value |
+|---|---|
+| Envelope | `{"alg": "HPKE-X25519-SHA256-AES256GCM", "kid", "enc", "ct"}` in place of `message.action` |
+| Cipher | HPKE (RFC 9180) base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM; fresh ephemeral key per message; `info` = `bluedots-exchange-action-v1` |
+| Bound to | `senderId\|receiverId\|transactionId\|messageId\|action` as associated data, so a ciphertext cannot be moved to another message |
+| Key published | In the signed JWKS (`/.well-known/jwks.json`) as `{"kty": "OKP", "crv": "X25519", "use": "enc", "kid", "x"}`, and in the registry entry as a key with `alg: x25519`. The sender reads it through the registry's `EncrPublicKey` lookup. The key comes from the Vault keyset (`encrPublicKey`) |
+| No key for the receiver | The message is not sent: `EXCHANGE_NOT_ADMITTED` (retried, since the key may not be published yet) |
+| Unknown `kid`, or the payload does not open or check | The receiver answers NACK `ENCRYPTION_FAILED`. The sender retries it, as the key may have rotated |
+| Plain-text fallback | None |
+
+### Retries
+
+A message that gets no answer is kept in the Adapter's Redis and sent again;
+the same `action_id` and `update_count` go out each time, so the other exchange
+applies it once.
+
+| Message | Queued when | Not queued |
+|---|---|---|
+| `on_status` (B → A) | A did not acknowledge | B's owner's answer stands whatever becomes of it |
+| `update` (A → B) | B did not acknowledge | - |
+| `confirm` (A → B) | The copy row is still `requested` | - |
+| `cancel` (A → B) | Never queued: the user sees `EXCHANGE_UNAVAILABLE` and can try again | - |
+
+First retry after 30 s, then twice as long each time up to 1 hour between
+tries, for 24 hours; after that the message is given up and a warning is logged
+(`… is not delivered after 24h0m0s; given up`). The worker looks every 15 s and
+several Adapters may share one Redis. A job's payload is encrypted to this
+exchange's own key, so Redis holds nothing readable; only the kind, the peer and
+the `action_id` are in clear.
+
+### Contact at rest
+
+A contact received from the other exchange is stored on an `action_events` row
+of the action, in `event_payload.exchange_contact`, encrypted with the
+exchange's `SIGNALS_PII_KEY` (AES-256-GCM, value starts with `v1:`). It is read
+back only for the contact-details route and is never logged.
+
+### Known limits
+
+| Limit | Status |
+|---|---|
+| Retiring a profile on A does not reach B; a record retired on B reaches A only as its copy disappearing at the next sync | Known limit in R2 |
+| A contact change after acceptance is not resent | Known limit in R2 |
+| A received contact is kept as long as its action row | Contact retention and deletion is a proposal (plan, "Contact retention and deletion"), not built |
+| Withdrawing consent after contact was shared | Not built. A user can withdraw only before B answers. Full DPDP handling is backlog #34 |
 
 ## Signing and verification
 

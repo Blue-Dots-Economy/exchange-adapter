@@ -1,8 +1,8 @@
 # Exchange in the aggregator console: Operator guide
 
-The network admin connects this exchange to another one, answers requests from
-other exchanges, and suspends, resumes or removes an agreement on the
-**Exchange** pages of the aggregator-dpg console. The aggregator API calls the
+The network admin connects this exchange to another one, writes and tests the
+mappings, answers requests from other exchanges, and suspends, resumes or removes
+an agreement on the **Exchange** pages of the aggregator-dpg console. The aggregator API calls the
 Exchange Adapter's Operator APIs (`/exchange/v1/operator/*`); every change is
 recorded with the person who made it.
 
@@ -15,7 +15,7 @@ recorded with the person who made it.
 | Shown when | The aggregator API has `EXCHANGE_ADAPTER_URL` set |
 | Who approves | The exchange that shares its data. A request waits until its network admin approves |
 | Adapter access | The aggregator API's Keycloak client-credentials token (client `aggregator-dpg`), and header `x-exchange-actor` with the person's email |
-| First step | **Publish** this exchange (panel **This exchange**). **Connect** stays disabled until it is published |
+| First step | None: the `exchange-init` container registered and published this exchange at first start. **This exchange** shows Published. **Connect** is disabled only while it is not published |
 
 ```mermaid
 sequenceDiagram
@@ -25,7 +25,7 @@ sequenceDiagram
   participant B as Adapter B
   participant GB as aggregator B
   actor NB as Network admin B
-  NA->>GA: Connect: B's id, packs, mappings
+  NA->>GA: Connect: B's id, packs, mappings (written, checked, tested)
   GA->>A: Operator API call
   A->>B: request (signed)
   Note over B: waits in Requests
@@ -39,25 +39,48 @@ sequenceDiagram
 |---|---|
 | `request` | Signature against the keys the sender publishes; addressed to this exchange; not expired (7 days) |
 | `accepted` | The same, and that it answers a pending request this exchange sent to that sender |
+| `withdrawn` | The same, and that it withdraws a request that sender sent and that is still pending here |
 
 ## Tasks
 
-### Publish this exchange
+### This exchange
 
 Each exchange publishes its own signed documents before it connects: its
-identity, its public key and the packs it offers. The other exchange reads them
-to verify every message.
+identity, its public keys and the packs it offers. The other exchange reads them
+to verify every message. **Exchange** → **This exchange** shows them.
 
-| Step | Console (**Exchange** → **This exchange**) | aggregator API |
+Registering and the first publish are done at first start by the
+`exchange-init` container, so a new install is ready to connect. It publishes
+once, at revision 1 (projection TTL `EXCHANGE_PROJECTION_TTL`, default 7200), and
+does nothing on later starts. To check it:
+
+```sh
+docker logs exchange-a-init      # B: exchange-b-init
+```
+
+It ends with the publish output, or `<exchange id> is already published at
+revision <n>; nothing to do`.
+
+| Part of the panel | Shows |
+|---|---|
+| **State** | Not registered, Registered, not published, or Published, revision n |
+| Name, id, **Issued** | This exchange's name and id; when the current revision was issued |
+| **Key fingerprint (SHA-256)** | The fingerprint another network admin compares when connecting |
+| **Projection TTL** | How long another exchange keeps a copy |
+| **Packs offered** | One pill per pack. Select one to open a table of its fields: **Field**, **Type**, **Required**, **Private**, **Allowed values**, **Format or pattern**; a private field shows **Held back**. Fields are grouped by the schema's sections, then **Other fields** |
+
+To publish again, after signals' item schemas change (a schema added, or no
+longer served), or to change the projection TTL:
+
+| Step | Console (**This exchange** → **Publish**) | aggregator API |
 |---|---|---|
-| 1 | Check **State**: Not registered, Registered, not published, or Published, revision n | `GET /v1/exchange/self` |
-| 2 | Set **Projection TTL (seconds)**: how long another exchange keeps a copy (default 7200) | - |
-| 3 | **Publish**, confirm. The first time, this also registers this exchange | `POST /v1/exchange/self/publish` `{"projectionTtl"}` |
-| 4 | **State** shows the new revision; **Key fingerprint** and **Packs offered** are filled | - |
+| 1 | Set **Projection TTL (seconds)** (a whole number above zero) | - |
+| 2 | **Publish**, confirm | `POST /v1/exchange/self/publish` `{"projectionTtl"}` |
+| 3 | **State** shows the next revision | `GET /v1/exchange/self` |
 
-Publish again after signals' item schemas change (a schema added, or no longer
-served). Each publish is recorded with the person who made it
-(`GET /v1/exchange/events?exchangeId=<this exchange's id>`).
+If the exchange was never registered (for example `exchange-init` did not
+finish), the same **Publish** registers it first. Each publish is recorded with
+the person who made it (`GET /v1/exchange/events?exchangeId=<this exchange's id>`).
 
 ### Connect to another exchange
 
@@ -67,13 +90,49 @@ You ask; the other exchange's network admin approves.
 |---|---|---|
 | 1 | Enter the **Exchange id** → **Check** | `POST /v1/exchange/exchanges/preview` `{"domain"}` |
 | 2 | Compare **Key fingerprint (SHA-256)** with the one the other network admin gives you | - |
-| 3 | Tick the **Packs to copy** | - |
-| 4 | For a pack in a schema this exchange lacks: under **Where each pack goes**, pick **Our schema** and enter the **Mapping file** (https) | - |
-| 5 | **Send request**. **Requests** lists it as Sent, Pending | `POST /v1/exchange/exchanges` `{"domain","schemaPacks","mappings"}` |
-| 6 | When the other exchange approves, **Exchange** shows it Active | - |
+| 3 | Read **Current relationship**, when there is one: **Already connected** with its packs, and **Request pending** with a link to **Requests** | - |
+| 4 | Tick the **Packs to copy**. A pack already granted (**Already granted**) or in a pending request (**Request pending**) is ticked and disabled. When none is left, the page says there is nothing new to ask for | - |
+| 5 | Under **Where each pack goes**, set **Our schema** per ticked pack (below) | - |
+| 6 | **Send request**. **Requests** lists it as Sent, Pending | `POST /v1/exchange/exchanges` `{"domain","schemaPacks","mappings"}` |
+| 7 | When the other exchange approves, **Exchange** shows it Active | - |
 
-A pack with no matching schema and no mapping is refused at step 5 with `… name
-a mapping target`. One request per exchange can be pending at a time.
+One request per exchange can be pending at a time; a connect for packs already
+granted or while one is pending is refused (409 `EXCHANGE_PACKS_ALREADY_GRANTED`,
+`EXCHANGE_REQUEST_PENDING`).
+
+**Our schema** and the mapping, per pack:
+
+| Case | What the page shows | What you do |
+|---|---|---|
+| This exchange has the same schema | **Not mapped**, with "Same schema here: no mapping needed" | Nothing. Choose one of our schemas instead only to convert into it |
+| No matching schema here | "No matching schema here: choose one of ours and add a mapping"; **Send request** stays disabled until one is chosen | Choose **Our schema**, then write the mapping |
+
+When a schema of ours is chosen, a **Mapping** editor opens for the pack. The
+mapping is written or pasted there as text, in JSON or YAML (the format is
+detected and shown). The mapping is not a URL and no file is placed by hand.
+
+| Button | What it does | aggregator API |
+|---|---|---|
+| **Format** | Re-indents JSON (JSON only) | - |
+| **Check** | Compiles the mapping as a sync would. **The mapping checks (YAML).** or the errors, each as **Line n: message** | `POST /v1/exchange/mappings/check` |
+| **Test on a sample record** | Runs the mapping on one record and shows **Input (other exchange)**, **Output (our schema)**, and the errors our schema finds in the output. Needs our schema chosen | `POST /v1/exchange/mappings/test` |
+
+**Test on a sample record** uses a live record of the other exchange when this
+exchange already copies the pack from it. Before the first approval it cannot
+(409 `EXCHANGE_NO_SAMPLE`); a box then opens: paste one record of the other
+exchange as a JSON object and **Test with this sample**. The repository has one
+for the demo mapping:
+`deploy/exchange/mappings/exchange-a.local/exchange-b.local/job_posting_2.0_v2.sample.json`.
+
+**Send request** checks the mappings again and refuses a mapping that does not
+check (400 `EXCHANGE_MAPPING_INVALID`, the errors listed on the page). Nothing is
+saved before that. A mapping that checks is saved on this exchange's front door
+as a new file, `mappings/<other exchange id>/<item type>-<UTC time>.<yaml|json>`,
+and the request records its URL. Each save is a new file, so a sync reads it at
+once and earlier versions stay.
+
+A pack with no matching schema and no mapping target is refused with `… name
+a mapping target`.
 
 The other network admin reads their own fingerprint from their published keys:
 
@@ -85,11 +144,27 @@ curl -sk https://<their exchange id>/.well-known/jwks.json | python3 -c 'import 
 
 | Step | Console (**Exchange** → **Requests**) | aggregator API |
 |---|---|---|
-| 1 | **Waiting for your approval** shows who asks and for which packs | `GET /v1/exchange/requests` |
+| 1 | **Waiting for your approval** shows who asks (**From** the exchange) and **Asks for** which packs | `GET /v1/exchange/requests` |
 | 2 | Untick any pack you do not share | - |
 | 3 | **Approve** (or **Approve n of m**), or **Reject** and confirm | `POST /v1/exchange/requests/{requestId}/approve` `{"schemaPacks"}`, or `/reject` |
 
 Approve lets the other exchange read the approved packs and sends it the answer.
+**All requests** lists every request, sent and received. A request the other
+exchange withdrew before you answered shows **Withdrawn by <exchange>** and can no
+longer be approved or rejected. A request that was answered or withdrawn while the
+page was open shows "This request is no longer pending. Refresh the page."
+
+### Sent requests: edit mappings, withdraw
+
+A request you sent that is still Pending shows two buttons in **Requests**.
+
+| Button | What it does | aggregator API |
+|---|---|---|
+| **Edit mappings** | Opens the mapping editor for each pack (as in Connect, with Check and Test). Your mappings are your own settings, applied when the other exchange approves; it never sees them. The saved text is not shown: leave a mapping empty to keep it, or write a new one. **Save mappings** | `PUT /v1/exchange/requests/{requestId}/mappings` |
+| **Withdraw** | Confirm. The other exchange is told, and can no longer approve or reject it. To ask again, send a new request | `POST /v1/exchange/requests/{requestId}/withdraw` |
+
+**Resend** on a request (a sent request, an answer, or a withdrawal) tries the
+delivery again when the other exchange was unreachable.
 
 ### Suspend, resume, remove
 
@@ -102,20 +177,38 @@ Approve lets the other exchange read the approved packs and sends it the answer.
 The other exchange's Adapter stops or resumes once its cached registry lookup
 expires (`cacheTTL`, 60 s by default). The other exchange is not told.
 
-### Change mappings
+### One exchange: summary, data flow, history
 
-**Open** → **Change mappings**, set **Our schema** and **Mapping file** per
-pack, **Save mappings** (`PUT /v1/exchange/exchanges/{id}/mappings`). The next
+**Exchange** → **Open** on an exchange shows, from the top:
+
+| Part | Shows |
+|---|---|
+| Header | Name, status, id, descriptor revision, key fingerprint; **Suspend** or **Resume**, and **Remove** |
+| Summary tiles | **We copy** (packs), **They copy** (packs, or None), **Connected since**, **Mappings** (count) |
+| **Data flow** | One card per pack we copy: their pack, the mapping file (with **Copy mapping link**, or **No mapping file**), our schema (or **Stored as-is**), and **View** and **Edit** |
+| **History** | A timeline, below |
+
+**View** opens the saved mapping text read-only. **Edit** (or **Change mappings**)
+opens the mapping editor for every pack, with Check and Test on a sample record
+as in Connect. **Save mappings** applies them
+(`PUT /v1/exchange/exchanges/{id}/mappings`) and shows "Mappings saved."; the next
 sync converts with them.
 
-The Adapter caches a mapping file by its URL for up to 1 hour. To apply an edit
-immediately, publish the edited file under a new name and save that URL.
+Text you changed is saved as a new file on this exchange's front door
+(`mappings/<exchange id>/<item type>-<UTC time>.<yaml|json>`); text left as it was
+read keeps its saved URL, so no new copy is made. A sync reads a new file at once:
+no restart, and no waiting for a cache.
 
 ### History
 
-**Open** → **History**: time, action, who (the person, or `<exchange id>
-(message)` for a message from the other exchange), status before and after, and
-the error of a failed action. API: `GET /v1/exchange/events?exchangeId={id}`.
+On the exchange page, **History**: a timeline with, per event, what happened
+(for example Connection requested, Request received, Request approved, Approved
+by <exchange>, Request rejected, Rejected by <exchange>, Mappings changed,
+Request withdrawn, Withdrawn by <exchange>, Suspended, Resumed, Removed,
+Published), who (the person, or `<exchange id> (message)` for a message from the
+other exchange), when, the status before and after, and for a failed action a
+short message with the error under **Details**. API:
+`GET /v1/exchange/events?exchangeId={id}`.
 
 ## API reference
 
@@ -131,10 +224,15 @@ the error of a failed action. API: `GET /v1/exchange/events?exchangeId={id}`.
 | `PUT /v1/exchange/exchanges/{id}/mappings` | The peer, with the new mappings |
 | `DELETE /v1/exchange/exchanges/{id}` | `{status: "absent", deleted}` |
 | `GET /v1/exchange/requests` | Requests; `direction=incoming\|outgoing`, `state` |
-| `POST /v1/exchange/requests/{requestId}/approve`, `/reject`, `/resend` | The request |
+| `POST /v1/exchange/requests/{requestId}/approve`, `/reject`, `/resend`, `/withdraw` | The request |
+| `PUT /v1/exchange/requests/{requestId}/mappings` | The pending outgoing request, with the new mappings |
+| `GET /v1/exchange/exchanges/{id}/mapping?schemaPack=<pack>` | The saved mapping of one pack, as text (`404` when it has none) |
+| `POST /v1/exchange/mappings/check` `{"content"}` | `{valid, format, errors}`; each error has a line and a message |
+| `POST /v1/exchange/mappings/test` | A mapping run on one record: `source` (`live` or `sample`), `input`, `output`, `errors` |
+| `GET /v1/exchange/schemas?pack=<pack URL>` | One of this exchange's packs as fields |
 | `GET /v1/exchange/events` | History; `exchangeId` to filter |
 | `GET /v1/exchange/self` | This exchange: `registered`, `published`, `revision`, `issuedAt`, `projectionTtl`, `keyFingerprint`, `schemaPacks` |
-| `POST /v1/exchange/self/publish` | Registers the first time, then signs and publishes at the next revision; returns the same view |
+| `POST /v1/exchange/self/publish` | Signs and publishes at the next revision (registers first when the exchange is not registered); returns the same view |
 
 The Adapter's Operator APIs are the same paths under `/exchange/v1/operator`,
 called only by the aggregator API.
@@ -142,7 +240,7 @@ called only by the aggregator API.
 | aggregator error | Meaning |
 |---|---|
 | `404 NOT_FOUND` | No `exchange.operate`, or no Adapter configured |
-| `400`, `404`, `409`, `410` `EXCHANGE_*` | The Adapter refused the change; its message is shown |
+| `400`, `404`, `409`, `410` `EXCHANGE_*` | The Adapter refused the change; its message is shown. Named ones: `EXCHANGE_MAPPING_INVALID` (400, the errors in `fields.errors`), `EXCHANGE_NO_SAMPLE` (409), `EXCHANGE_PACKS_ALREADY_GRANTED` and `EXCHANGE_REQUEST_PENDING` (409, the packs in `fields.packs`), `EXCHANGE_NOT_PENDING` (409) |
 | `502 EXCHANGE_PEER_FAILED` | The other exchange's documents could not be fetched or verified |
 | `502 EXCHANGE_ADAPTER_AUTH_FAILED` | The Adapter refused the aggregator API's token |
 | `502 EXCHANGE_ADAPTER_UNAVAILABLE` | The Adapter did not answer in time, or could not be reached |
@@ -158,9 +256,10 @@ page to see the result.
 |---|---|---|
 | No **Exchange** in the menu | The user lacks `exchange.operate`, or `EXCHANGE_ADAPTER_URL` is not set | Assign the capability; set the URL on the aggregator API |
 | `EXCHANGE_ADAPTER_AUTH_FAILED` | The Adapter does not accept the token: wrong `issuer`, `jwksUrl` or `clientIds` in its `operatorApi` settings | Match them to the realm and client the aggregator API uses |
-| **Connect** is disabled | This exchange is not published | **Publish** in **This exchange** |
+| **Connect** is disabled | This exchange is not published: `exchange-init` has not finished or failed | `docker logs exchange-a-init` (B: `exchange-b-init`); fix the cause and `docker start -a` it again, or **Publish** in **This exchange** |
 | **Check** shows the other exchange could not be verified | Its documents are unreachable or their signature fails | Ask its network admin to **Publish**; check its front door serves `/.well-known/exchange` |
 | A request shows a delivery error | The other exchange was unreachable | **Resend** in **Requests** once it is up |
 | A request is Expired | Not answered within 7 days | Send a new request |
-| A mapping change has no effect | The Adapter still holds the old file for that URL | Save the mapping under a new file name |
+| **Send request** or **Save mappings** shows `The mapping does not check` | A mapping has errors | Fix the lines listed, **Check** again |
+| **Test on a sample record** asks for a sample | No live record: this exchange does not copy that pack from the other one yet | Paste one record of the other exchange as JSON and **Test with this sample** |
 | Suspend or remove shows `run the purge again` | signals-search did not delete the copies | Fix the search service, then `exchange-handshake purge --network-id <id>` |
