@@ -1,4 +1,7 @@
-# Local exchange A (exchange-a.local). Generated alongside exchange-b.yaml; keep the two in step.
+# Exchange Adapter config for one local exchange. A template: the exchange-config
+# step in docker-compose.yml fills in the EXCHANGE_* values from the stack's
+# environment and writes the result where the Adapter reads it. Only those
+# names are replaced; everything else is passed through as written.
 appName: "bluedots-exchange-adapter"
 serviceName: "bluedots-exchange-adapter"
 log:
@@ -43,11 +46,11 @@ plugins:
   crawler:
     id: crawler
     config:
-      participantId: exchange-a.local
+      participantId: ${EXCHANGE_ID}
       federationEnabled: "true"
       signingKeyFrom: keyManager
       federationSink: signalsSearch
-      signalsSearchUrl: http://signals-search-api:3100
+      signalsSearchUrl: ${EXCHANGE_SIGNALS_SEARCH_URL}
       federationRefreshSeconds: "5"
       catalogIntervalSeconds: "5"
       federationPageSize: "100"
@@ -55,7 +58,7 @@ plugins:
       # Keycloak client-credentials grant for client exchange-adapter, the
       # secret in the environment variable named. Shared by every step below.
       <<: &serviceToken
-        tokenUrl: http://keycloak:8080/realms/bluedots/protocol/openid-connect/token
+        tokenUrl: ${EXCHANGE_KEYCLOAK_TOKEN_URL}
         clientId: exchange-adapter
         clientSecretEnv: EXCHANGE_ADAPTER_CLIENT_SECRET
 modules:
@@ -65,14 +68,14 @@ modules:
     handler:
       type: std
       role: bpp
-      subscriberId: exchange-a.local
+      subscriberId: ${EXCHANGE_ID}
       plugins:
         registry: *registry
         keyManager: *keyManager
         cache: &cache
           id: cache
           config:
-            addr: redis:6379
+            addr: ${EXCHANGE_REDIS_ADDR}
         signValidator: &signValidator
           id: signvalidator
           config:
@@ -83,7 +86,7 @@ modules:
           # Answers a sync discover from this exchange's signals-search (R1.4).
           - id: exchangeSync
             config:
-              signalsSearchUrl: http://signals-search-api:3100
+              signalsSearchUrl: ${EXCHANGE_SIGNALS_SEARCH_URL}
               <<: *serviceToken
           # Performs a confirm, an action another exchange's user takes on a
           # record of this one, on signals-dpg (R2.1). redisAddr is where the
@@ -91,7 +94,7 @@ modules:
           - id: exchangeAction
             config:
               signalsDpgUrl: http://signals-api:2742
-              redisAddr: redis:6379
+              redisAddr: ${EXCHANGE_REDIS_ADDR}
               # This Adapter's own address: where the contact of the acting user
               # is handed over to be sent to the other exchange (R2.5).
               adapterUrl: http://127.0.0.1:8081
@@ -117,7 +120,7 @@ modules:
     handler:
       type: std
       role: bap
-      subscriberId: exchange-a.local
+      subscriberId: ${EXCHANGE_ID}
       plugins:
         registry: *registry
         keyManager: *keyManager
@@ -127,7 +130,7 @@ modules:
         router:
           id: router
           config:
-            routingConfig: /app/config/routing/exchange-a-caller.yaml
+            routingConfig: /app/config/routing/caller.yaml
         middleware:
           - id: reqpreprocessor
             config:
@@ -145,7 +148,7 @@ modules:
     path: /api/v1/action/perform
     handler:
       type: actionEntry
-      subscriberId: exchange-a.local
+      subscriberId: ${EXCHANGE_ID}
       plugins: &actionEntryPlugins
         registry: *registry
         keyManager: *keyManager
@@ -155,13 +158,13 @@ modules:
         signalsDpgUrl: http://signals-api:2742
         confirmTimeout: 10s
         # The retry queue (R25-7).
-        redisAddr: redis:6379
+        redisAddr: ${EXCHANGE_REDIS_ADDR}
         <<: *serviceToken
   - name: actionEntryBulk
     path: /api/v1/action/perform/bulk
     handler:
       type: actionEntry
-      subscriberId: exchange-a.local
+      subscriberId: ${EXCHANGE_ID}
       plugins: *actionEntryPlugins
       settings: *actionEntrySettings
   # update-status (R2.5): the owner's response on a request from another
@@ -170,7 +173,7 @@ modules:
     path: /api/v1/action/update-status
     handler:
       type: actionEntry
-      subscriberId: exchange-a.local
+      subscriberId: ${EXCHANGE_ID}
       plugins: *actionEntryPlugins
       settings: *actionEntrySettings
   # Internal, loopback only, on no front door: the receiver hands over the
@@ -179,7 +182,7 @@ modules:
     path: /exchange/v1/internal/update
     handler:
       type: actionEntry
-      subscriberId: exchange-a.local
+      subscriberId: ${EXCHANGE_ID}
       plugins: *actionEntryPlugins
       settings: *actionEntrySettings
   # Internal: run a sync now (POST /crawl/sync {"exchangeId": "…"}). Not on the
@@ -197,26 +200,26 @@ modules:
     path: /exchange/v1/operator/
     handler:
       type: operatorApi
-      subscriberId: exchange-a.local
+      subscriberId: ${EXCHANGE_ID}
       registryUrl: http://exchange-registry:8081
       plugins: &handshakePlugins
         registry: *registry
         keyManager: *keyManager
         cache: *cache
       settings:
-        issuer: http://exchange-a-kc.localhost:8080/realms/aggregator
-        jwksUrl: http://keycloak:8080/realms/aggregator/protocol/openid-connect/certs
+        issuer: ${EXCHANGE_OPERATOR_ISSUER}
+        jwksUrl: ${EXCHANGE_OPERATOR_JWKS_URL}
         signalsApiUrl: http://signals-api:2742
-        signalsSearchUrl: http://signals-search-api:3100
+        signalsSearchUrl: ${EXCHANGE_SIGNALS_SEARCH_URL}
         # The purge's token (tokenClientId, apart from clientIds: the clients
         # allowed to call the Operator APIs).
-        tokenUrl: http://keycloak:8080/realms/bluedots/protocol/openid-connect/token
+        tokenUrl: ${EXCHANGE_KEYCLOAK_TOKEN_URL}
         tokenClientId: exchange-adapter
         clientSecretEnv: EXCHANGE_ADAPTER_CLIENT_SECRET
         # This exchange's own entry and published documents (Publish, D20-D22).
         publishDir: /srv/pub
         descriptorPath: /.well-known/exchange
-        name: Exchange A
+        name: ${EXCHANGE_NAME}
         operatingProfile: BlueDots/v0.1
   # Handshake messages from other exchanges, through the front door. Each is
   # checked against the signature of the exchange that sent it.
@@ -224,13 +227,13 @@ modules:
     path: /exchange/v1/handshake/
     handler:
       type: handshake
-      subscriberId: exchange-a.local
+      subscriberId: ${EXCHANGE_ID}
       registryUrl: http://exchange-registry:8081
       plugins: *handshakePlugins
       settings:
         signalsApiUrl: http://signals-api:2742
-        signalsSearchUrl: http://signals-search-api:3100
+        signalsSearchUrl: ${EXCHANGE_SIGNALS_SEARCH_URL}
         # The purge's token.
-        tokenUrl: http://keycloak:8080/realms/bluedots/protocol/openid-connect/token
+        tokenUrl: ${EXCHANGE_KEYCLOAK_TOKEN_URL}
         tokenClientId: exchange-adapter
         clientSecretEnv: EXCHANGE_ADAPTER_CLIENT_SECRET

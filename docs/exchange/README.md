@@ -13,54 +13,45 @@ Exchange settings), so the code keeps upstream's names as defaults.
 
 ## Local stack
 
-Two Blue Dots stacks simulate two deployments, each with its own exchange:
-
-| Stack | Compose project | Exchange | Signals |
-|---|---|---|---|
-| A | `signals-dpg` | `exchange-a.local` | postgres, redis, API, UI |
-| B | `signals-dpg-b` (settings in `stack-b.env`) | `exchange-b.local` | postgres, redis, API, UI (port 3000) |
-
 `deploy/exchange/docker-compose.yml` is one exchange: front door (TLS), adapter,
-registry and Vault. Its registry keeps data in its stack's Postgres and its
-adapter caches lookups in its stack's Redis, so it runs through
-`signals-dpg/local-setup/docker-compose.exchange.yml` (signals-dpg
-`LOCAL_SETUP.md` §8), with signals-dpg cloned next to `exchange-adapter/` (or `EXCHANGE_ADAPTER_DIR` set). The
-stacks meet only on the Docker network `bluedots-exchanges` and trust each other
-through the CA in the volume `bluedots-exchange-tls`.
+registry and OpenBao (signing keys). Its registry keeps data in its stack's
+Postgres and its adapter caches lookups in its stack's Redis, so a stack's
+compose includes it (with `docker-compose.${EXCHANGE_TOPOLOGY:-solo}.yml`),
+behind the `exchange` profile, on by default:
 
-```sh
-cd <parent>/signals-dpg/local-setup
-docker network create bluedots-exchanges          # once
-docker volume create bluedots-exchange-tls        # once
-docker compose -f docker-compose.exchange.yml build exchange-adapter
-docker compose -f docker-compose.exchange.yml up -d
-docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
-  -f docker-compose.exchange.yml --profile keycloak up -d
-curl -s localhost:8092/health     # "service":"bluedots-exchange-adapter"
-```
+| Stack | Where | What |
+|---|---|---|
+| signals-dpg | `signals-dpg/local-setup` (`LOCAL_SETUP.md` §8) | signals, search and the exchange |
+| aggregator-dpg full stack | `aggregator-dpg/local-setup` (`LOCAL_SETUP.md` §11) | everything, with the console's Exchange pages |
+| Two-exchange demo | `aggregator-dpg/local-setup/exchange-demo` (`README.md` there) | two stacks, A (`signals-dpg`) and B (`signals-dpg-b`), on the shared network `bluedots-exchanges` and CA volume `bluedots-exchange-tls` (`EXCHANGE_TOPOLOGY=peer`, `docker-compose.peer.yml`) |
+
+The checkouts sit next to each other (`EXCHANGE_ADAPTER_DIR` overrides this
+one's path). The Adapter reads one config template,
+`deploy/exchange/config/exchange.yaml`, filled in from the stack's settings by
+the `exchange-config` step.
 
 | Service (container in A / B) | Host port A / B | Purpose |
 |---|---|---|
-| `exchange-adapter` (`exchange-a-adapter` / `exchange-b-adapter`) | `8092` / `8093` | Adapter; config `deploy/exchange/config/<prefix>.yaml` |
-| `exchange-edge` | `8443` / `8444` | Front door on `https://<exchangeId>`: the published documents, schemas, mappings and `/discover` |
+| `exchange-adapter` (`exchange-a-adapter` / `exchange-b-adapter`) | `8092` / `8093` | Adapter; config from `deploy/exchange/config/exchange.yaml` |
+| `exchange-edge` | `8443` / `8444` | Front door on `https://<exchangeId>`: the published documents, schemas, mappings, `/discover` and the handshake and action paths |
+| `exchange-api-front` | `2744` / `2745` | Actions through the Adapter, the rest to signals-api (the API host's ingress in a deployment) |
 | `exchange-registry` | `8094` / `8095` | Sunbird RC v2.1.0, database `registry` in its stack's Postgres; schemas in `deploy/exchange/registry/schemas/` |
-| `exchange-vault` | `8200` / `8201` | Vault in dev mode (in memory); root token `exchange-local-root` |
-| `exchange-vault-init`, `exchange-keygen`, `exchange-certs`, `exchange-registry-dbinit` | - | One-shot: AppRoles, keyset, the shared CA and this exchange's certificate, registry database |
-| `exchange-init` (`exchange-a-init` / `exchange-b-init`) | - | One-shot, first start: registers this exchange and publishes it (revision 1), then exits. Later starts find the published descriptor and change nothing |
-| `exchange-handshake` | - | `handshake.py`, run on demand (Handshake) |
-| `exchange-stub-upstream` | - | Receives the purge unless pointed at signals-search; returns 200 |
+| `exchange-vault` | `8200` / `8201` | OpenBao 2.6.3, as in the Helm chart: raft storage in the volume `exchange-vault-data`, unsealed by a static seal key in the same volume (local only) |
+| `exchange-vault-init`, `exchange-keygen`, `exchange-certs`, `exchange-config`, `exchange-registry-dbinit` | - | One-shot: OpenBao set-up and AppRoles, keyset (never overwritten), the CA and this exchange's certificate, the Adapter config, registry database |
+| `exchange-init` (`exchange-a-init` / `exchange-b-init`) | - | One-shot, every start: registers this exchange and publishes it once. Later starts change nothing, unless the published documents carry another key (publishes again); a registry entry with another key stops it with "the key store was reset" |
+| `exchange-handshake` | - | `handshake.py`, run on demand, for recovery (profile `tools`) |
 
 Only the front doors are meant for other exchanges. The adapter ports are
 published for local testing: `/exchange/v1/caller/` takes unsigned requests.
 
-After the handshake below, send a message from A to B through A's caller:
+After the handshake below, send a message from A to B through A's caller (with `EXCHANGE_PEER_URL=https://exchange-b.local` for A, the caller's target):
 
 ```sh
 curl -s -X POST localhost:8092/exchange/v1/caller/discover \
   -H 'Content-Type: application/json' -d @deploy/exchange/test/discover-a-to-b.json
 ```
 
-Run all checks (handshake through the APIs, signatures, suspend, resume, remove, sync, purge):
+Run all checks against the two-exchange demo (handshake through the APIs, signatures, suspend, resume, remove, sync, purge):
 
 ```sh
 ./deploy/exchange/test/run.sh        # a few minutes; QUICK=1 runs the signature checks only
@@ -89,14 +80,14 @@ its user-facing names made configurable, plus Blue Dots commands
 exchange it acts for:
 
 ```sh
-docker compose -f docker-compose.exchange.yml run --rm exchange-handshake <command>      # A
-docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
-  -f docker-compose.exchange.yml run --rm exchange-handshake <command>                  # B
+# in aggregator-dpg/local-setup/exchange-demo, with A and B from its README.md
+A run --rm exchange-handshake <command>      # A
+B run --rm exchange-handshake <command>      # B
 ```
 
 | Command | What it does |
 |---|---|
-| `init` | What `exchange-init` runs: `register`, then `publish` once. When a descriptor is already published it prints `<exchange id> is already published at revision <n>; nothing to do`, so a restart never raises the revision. The projection TTL is `EXCHANGE_PROJECTION_TTL` (default 7200) |
+| `init` | What `exchange-init` runs: `register`, then `publish` once. When a descriptor with the key store's key is already published it prints `<exchange id> is already published at revision <n>; nothing to do`, so a restart never raises the revision; documents with another key are published again. The projection TTL is `EXCHANGE_PROJECTION_TTL` (default 7200) |
 | `register` | Recovery; `exchange-init` does this at first start. Creates our own registry entry from the Vault keyset (signing key, and the X25519 encryption key when the keyset has one), and one schema pack per item schema signals serves. Create only; re-run after signals adds an item schema. |
 | `publish` | Recovery; use the console's **Publish**. Signs and writes our documents: `/.well-known/exchange`, `jwks.json` (signing key and the `use: enc` key), `schema-packs.json`, and each item schema under `/schemas/`. Re-run after any change to our entry or to signals' item schemas. |
 | `verify --network-id <id>` | Fetches a peer's documents and checks their signature. Changes nothing. |

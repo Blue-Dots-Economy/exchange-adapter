@@ -1,10 +1,8 @@
 #!/bin/sh
 # Signing, verification and the handshake between the two local exchanges,
-# through the Operator APIs (R2.10). Needs both stacks running, from
-# signals-dpg/local-setup (LOCAL_SETUP.md §8):
-#   docker compose -f docker-compose.exchange.yml up -d
-#   docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
-#     -f docker-compose.exchange.yml --profile keycloak up -d
+# through the Operator APIs (R2.10). Needs both stacks of the two-exchange demo
+# running (aggregator-dpg/local-setup/exchange-demo, README.md there: A up -d,
+# B up -d).
 # Run from the repository root. Takes a few minutes: a suspend or remove
 # reaches the receiver once its cached registry lookup expires (cacheTTL).
 #
@@ -13,7 +11,7 @@
 # aggregator API uses). Either set the tokens:
 #   OPERATOR_TOKEN_A, OPERATOR_TOKEN_B
 # or the client, whose token is read from the realm each Adapter trusts (the
-# aggregator realm of the local demo, signals-dpg/local-setup/docker-compose.aggregator.yml):
+# aggregator realm of the local demo, aggregator-dpg/local-setup/exchange-demo):
 #   OPERATOR_CLIENT_ID (default aggregator-dpg), OPERATOR_CLIENT_SECRET
 #   OPERATOR_REALM (default aggregator)
 #   KEYCLOAK_A_URL (default http://exchange-a-kc.localhost:8080),
@@ -137,11 +135,16 @@ check() {
 	fi
 	vars="-e SCHEMA_CONTEXT=$schema_context"
 	for kv in "$@"; do vars="$vars -e $kv"; done
+	# A's key, read with A's adapter role (it may read only that key).
+	vault_token=$(curl -sf -X POST -d '{"role_id":"exchange-a-adapter","secret_id":"exchange-a-adapter-local-secret"}' \
+		"http://localhost:${EXCHANGE_A_VAULT_PORT:-8200}/v1/auth/approle/login" |
+		sed -n 's/.*"client_token":"\([^"]*\)".*/\1/p')
+	[ -n "$vault_token" ] || fail "cannot log in to A's key store as exchange-a-adapter"
 	out=$(mktemp)
 	# shellcheck disable=SC2086
 	if docker run --rm --network "$network" --add-host host.docker.internal:host-gateway \
 		-v "$repo":/src -w /src -v exchange-adapter-gomod:/go/pkg/mod \
-		-e VAULT_ADDR=http://host.docker.internal:${EXCHANGE_A_VAULT_PORT:-8200} -e VAULT_TOKEN=exchange-local-root \
+		-e VAULT_ADDR=http://host.docker.internal:${EXCHANGE_A_VAULT_PORT:-8200} -e VAULT_TOKEN="$vault_token" \
 		-e RECEIVER_URL=http://exchange-b-adapter:8081/exchange/v1/receiver \
 		$vars golang:1.26 \
 		go test -count=1 -tags exchange_integration -run "$run" -v ./deploy/exchange/test/ >"$out" 2>&1; then
@@ -194,6 +197,8 @@ echo "401 without a token"
 step "start from no agreement"
 op a DELETE "/exchanges/$b" >/dev/null
 op b DELETE "/exchanges/$a" >/dev/null
+# A fresh install holds no peer, so there was nothing to remove (R2.6).
+removed_on_b=$(cat "$status_file")
 r=$(expect 200 a GET /exchanges)
 has "$r" '^\[\]$' "A still holds a peer"
 r=$(expect 200 b GET /exchanges)
@@ -240,7 +245,9 @@ check
 step "every change is recorded, with the actor"
 events=$(expect 200 b GET "/events?exchangeId=$a")
 has "$events" '"actor":"run.sh"' "the actor header in B's history"
-for action in request_received reject approve remove; do has "$events" "\"action\":\"$action\"" "B's $action event"; done
+actions="request_received reject approve"
+[ "$removed_on_b" = 200 ] && actions="$actions remove"
+for action in $actions; do has "$events" "\"action\":\"$action\"" "B's $action event"; done
 r=$(expect 200 a GET "/events?exchangeId=$b")
 has "$r" '"action":"accepted_received"' "A's accepted_received event"
 
@@ -289,7 +296,7 @@ fi
 # Masked records (R1.6): A's seeker profiles copied to B carry no phone or email,
 # a name or location only as its mask (e.g. R***, K***), and no location label, and no profile of an owner aged 18 or under,
 # or of unknown age, is copied. Only when A holds a live seeker profile (test
-# data: signals-dpg/local-setup/EXCHANGE_VERIFY.md step 22) and both
+# data: aggregator-dpg/local-setup/exchange-demo/EXCHANGE_VERIFY.md step 22) and both
 # signals-searches run with their Adapter keys. B asks A for its seeker profiles
 # through the APIs first.
 seekers_on_a=$(sql signals-postgres "SELECT count(*) FROM items WHERE item_network = 'blue_dot'

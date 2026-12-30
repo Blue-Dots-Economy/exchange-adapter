@@ -1,23 +1,29 @@
 # Blue Dots exchange layer, local only: one exchange for the Blue Dots stack it
 # runs in. Its registry keeps data in that stack's Postgres and its adapter
-# caches lookups in that stack's Redis, so this file runs only through
-# signals-dpg/local-setup/docker-compose.exchange.yml. Credentials below are
-# local-only.
+# caches lookups in that stack's Redis, so this file is included by a stack's
+# compose, never run alone:
+#   signals-dpg/local-setup/docker-compose.yml       signals + search + exchange
+#   aggregator-dpg/local-setup/docker-compose.yml    full stack + exchange
+# Credentials below are local-only.
 #
-# Two stacks simulate two deployments: exchange A in project signals-dpg (the
-# defaults below), exchange B in project signals-dpg-b (signals-dpg/local-setup/
-# stack-b.env). They reach each other only through the external network
-# bluedots-exchanges, and trust each other through the CA in the external
-# volume bluedots-exchange-tls. Create both once:
-#   docker network create bluedots-exchanges
-#   docker volume create bluedots-exchange-tls
+# Every service here is in the `exchange` profile (COMPOSE_PROFILES), on by
+# default in both stacks' .env.example. The exchange needs the stack's Keycloak
+# and signals-search.
 #
-# Service names repeat in both stacks, so on the shared network a stack reaches
-# its own containers by container name (${EXCHANGE_PREFIX}-adapter), never by
-# service name.
+# One exchange needs nothing created by hand: its network and CA volume belong
+# to the stack. A stack includes this file with
+# docker-compose.${EXCHANGE_TOPOLOGY:-solo}.yml (solo adds nothing). The
+# two-stack demo (aggregator-dpg/local-setup/exchange-demo) sets
+# EXCHANGE_TOPOLOGY=peer: docker-compose.peer.yml makes both external and shared, so two stacks
+# reach each other through the network bluedots-exchanges and trust each other
+# through the CA in the volume bluedots-exchange-tls.
 #
-# Operator commands (handshake.py), run on demand:
-#   docker compose -f docker-compose.exchange.yml run --rm exchange-handshake <command>
+# Service names repeat in both demo stacks, so on the shared network a stack
+# reaches its own containers by container name (${EXCHANGE_PREFIX}-adapter),
+# never by service name.
+#
+# Operator commands (handshake.py, kept for recovery), run on demand:
+#   docker compose run --rm exchange-handshake <command>
 
 x-registry-env: &registry-env
   connectionInfo_username: ${POSTGRES_USER:-postgres}
@@ -37,39 +43,58 @@ x-registry-env: &registry-env
   sunbird_sso_url: http://unused/auth
 
 services:
+  # Signing keys: OpenBao, as in the Helm chart, keeping its data in a volume so
+  # a recreated container keeps the keys (R2.6). It unseals itself from a key
+  # file created on the first start (static seal, vault/openbao.hcl).
   exchange-vault:
-    image: hashicorp/vault:2.2.2
+    profiles: ["exchange"]
+    image: openbao/openbao:2.6.3
     container_name: ${EXCHANGE_PREFIX:-exchange-a}-vault
-    command: server -dev -dev-listen-address=0.0.0.0:8200
+    restart: unless-stopped
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        [ -s /openbao/file/unseal.key ] || head -c 32 /dev/urandom > /openbao/file/unseal.key;
+        mkdir -p /openbao/file/raft &&
+        exec bao server -config=/openbao/config/openbao.hcl
     environment:
-      VAULT_DEV_ROOT_TOKEN_ID: exchange-local-root
-      VAULT_ADDR: http://127.0.0.1:8200
-    cap_add: [IPC_LOCK]
+      BAO_ADDR: http://127.0.0.1:8200
+    volumes:
+      - ./vault/openbao.hcl:/openbao/config/openbao.hcl:ro
+      - exchange-vault-data:/openbao/file
     ports:
       - "${EXCHANGE_VAULT_PORT:-8200}:8200"
     healthcheck:
-      test: ["CMD", "vault", "status"]
+      # Answers (exit 0 unsealed, 2 sealed or not initialised yet).
+      test: ["CMD-SHELL", "bao status >/dev/null 2>&1; [ $$? -ne 1 ]"]
       interval: 3s
       retries: 20
 
   exchange-vault-init:
-    image: hashicorp/vault:2.2.2
+    profiles: ["exchange"]
+    image: openbao/openbao:2.6.3
     container_name: ${EXCHANGE_PREFIX:-exchange-a}-vault-init
     entrypoint: ["sh", "/init.sh"]
     environment:
-      VAULT_ADDR: http://exchange-vault:8200
-      VAULT_TOKEN: exchange-local-root
+      BAO_ADDR: http://exchange-vault:8200
       EXCHANGE_IDS: ${EXCHANGE_ID:-exchange-a.local}
       ADAPTER_TOKEN_TTL: 5m
       ADAPTER_TOKEN_MAX_TTL: 15m
     volumes:
       - ./vault/init.sh:/init.sh:ro
+      - exchange-vault-data:/openbao/file
     depends_on:
       exchange-vault:
         condition: service_healthy
 
   exchange-keygen:
+    profiles: ["exchange"]
     image: ${EXCHANGE_ADAPTER_IMAGE:-exchange-adapter:dev}
+    # The Adapter image (exchange-keygen is built into it).
+    build: &adapter-build
+      context: ../..
+      dockerfile: Dockerfile.adapter-with-plugins
     container_name: ${EXCHANGE_PREFIX:-exchange-a}-keygen
     entrypoint: ["./exchange-keygen"]
     environment:
@@ -85,6 +110,7 @@ services:
   # The shared local CA, created by the first stack to start, and this
   # exchange's certificate, with the copied network-certs.sh (see federation/SOURCE).
   exchange-certs:
+    profiles: ["exchange"]
     image: alpine:3.20
     container_name: ${EXCHANGE_PREFIX:-exchange-a}-certs
     entrypoint:
@@ -99,6 +125,7 @@ services:
 
   # Creates the registry's database in this stack's Postgres when absent.
   exchange-registry-dbinit:
+    profiles: ["exchange"]
     image: postgres:17-alpine
     container_name: ${EXCHANGE_PREFIX:-exchange-a}-registry-dbinit
     entrypoint:
@@ -115,6 +142,7 @@ services:
         condition: service_healthy
 
   exchange-registry:
+    profiles: ["exchange"]
     image: ghcr.io/sunbird-rc/sunbird-rc-core:v2.1.0
     platform: linux/amd64
     container_name: ${EXCHANGE_PREFIX:-exchange-a}-registry
@@ -127,33 +155,60 @@ services:
       exchange-registry-dbinit:
         condition: service_completed_successfully
 
-  exchange-stub-upstream:
+  # Fills in config/exchange.yaml and config/routing/caller.yaml for this
+  # exchange and writes them where the Adapter reads them. Only the names listed
+  # are replaced. The defaults suit exchange A of signals-dpg's stack.
+  exchange-config:
+    profiles: ["exchange"]
     image: nginx:1.27-alpine
-    container_name: ${EXCHANGE_PREFIX:-exchange-a}-stub-upstream
+    container_name: ${EXCHANGE_PREFIX:-exchange-a}-config
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        mkdir -p /out/routing &&
+        vars='$$EXCHANGE_ID $$EXCHANGE_NAME $$EXCHANGE_REDIS_ADDR $$EXCHANGE_OPERATOR_ISSUER $$EXCHANGE_OPERATOR_JWKS_URL $$EXCHANGE_KEYCLOAK_TOKEN_URL $$EXCHANGE_SIGNALS_SEARCH_URL $$EXCHANGE_PEER_URL' &&
+        envsubst "$$vars" < /tpl/exchange.yaml > /out/exchange.yaml &&
+        envsubst "$$vars" < /tpl/routing/caller.yaml > /out/routing/caller.yaml
+    environment:
+      EXCHANGE_ID: ${EXCHANGE_ID:-exchange-a.local}
+      EXCHANGE_NAME: ${EXCHANGE_NAME:-Exchange A}
+      EXCHANGE_REDIS_ADDR: ${EXCHANGE_REDIS_ADDR:-redis:6379}
+      # Who may call the Operator APIs: tokens from this issuer (the address
+      # Keycloak pins, KEYCLOAK_HOSTNAME or KEYCLOAK_BASE_URL), keys from jwksUrl
+      # (as this stack's containers reach it). The demo's consoles use realm `aggregator`
+      # (EXCHANGE_OPERATOR_REALM); signals-dpg alone has no console.
+      EXCHANGE_OPERATOR_ISSUER: ${EXCHANGE_OPERATOR_ISSUER:-${KEYCLOAK_HOSTNAME:-${KEYCLOAK_BASE_URL:-http://localhost:8080}}/realms/${EXCHANGE_OPERATOR_REALM:-bluedots}}
+      EXCHANGE_OPERATOR_JWKS_URL: ${EXCHANGE_OPERATOR_JWKS_URL:-http://keycloak:8080/realms/${EXCHANGE_OPERATOR_REALM:-bluedots}/protocol/openid-connect/certs}
+      EXCHANGE_KEYCLOAK_TOKEN_URL: &token-url ${EXCHANGE_KEYCLOAK_TOKEN_URL:-http://keycloak:8080/realms/bluedots/protocol/openid-connect/token}
+      EXCHANGE_SIGNALS_SEARCH_URL: &search-url ${EXCHANGE_SIGNALS_SEARCH_URL:-http://signals-search-api:3100}
+      # The manual test path's target (README); nothing else uses it.
+      EXCHANGE_PEER_URL: ${EXCHANGE_PEER_URL:-https://peer.invalid}
     volumes:
-      - ./stub/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./config:/tpl:ro
+      - exchange-config:/out
 
   exchange-adapter:
+    profiles: ["exchange"]
     image: ${EXCHANGE_ADAPTER_IMAGE:-exchange-adapter:dev}
-    build:
-      context: ../..
-      dockerfile: Dockerfile.adapter-with-plugins
+    build: *adapter-build
     container_name: ${EXCHANGE_PREFIX:-exchange-a}-adapter
     restart: unless-stopped
     environment:
-      CONFIG_FILE: /app/config/${EXCHANGE_PREFIX:-exchange-a}.yaml
+      CONFIG_FILE: /app/config/exchange.yaml
       VAULT_ROLE_ID: ${EXCHANGE_PREFIX:-exchange-a}-adapter
       VAULT_SECRET_ID: ${EXCHANGE_PREFIX:-exchange-a}-adapter-local-secret
-      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       SSL_CERT_FILE: /tls/ca/ca.crt
       # The secret of the Keycloak client exchange-adapter (R2.1-R2.3), in the
       # Keycloak of the stack this exchange runs in. The Adapter's token for
       # signals-dpg and signals-search comes from it: sync and publish (R1.4),
       # confirms received and the action entry. Until it is set, they are
-      # refused (401); nothing is copied and no action is taken.
-      EXCHANGE_ADAPTER_CLIENT_SECRET: ${EXCHANGE_ADAPTER_CLIENT_SECRET:-not-set}
+      # refused (401); nothing is copied and no action is taken. The default is
+      # the local realm's dev secret.
+      EXCHANGE_ADAPTER_CLIENT_SECRET: &adapter-secret ${EXCHANGE_ADAPTER_CLIENT_SECRET:-exchange-adapter-dev-secret-change-me}
     volumes:
-      - ./config:/app/config:ro
+      - exchange-config:/app/config:ro
       - exchange-tls:/tls:ro
       # Published documents the front door serves; the Operator API writes them
       # on Publish (R2.10 D21).
@@ -162,14 +217,14 @@ services:
     ports:
       - "${EXCHANGE_PORT:-8092}:8081"
     depends_on:
+      exchange-config:
+        condition: service_completed_successfully
       exchange-keygen:
         condition: service_completed_successfully
       exchange-certs:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
-      exchange-stub-upstream:
-        condition: service_started
       exchange-registry:
         condition: service_started
 
@@ -177,6 +232,7 @@ services:
   # The web app's API URL points at it; perform goes to the Adapter, the rest
   # to signals-api.
   exchange-api-front:
+    profiles: ["exchange"]
     image: nginx:1.27-alpine
     container_name: ${EXCHANGE_PREFIX:-exchange-a}-api-front
     restart: unless-stopped
@@ -194,6 +250,7 @@ services:
   # Front door: the published documents and /discover, over TLS, on the
   # exchange id. Other exchanges reach it by that name on the shared network.
   exchange-edge:
+    profiles: ["exchange"]
     image: nginx:1.27-alpine
     container_name: ${EXCHANGE_PREFIX:-exchange-a}-edge
     restart: unless-stopped
@@ -244,12 +301,11 @@ services:
       HANDSHAKE_LOG: /var/log/exchange/handshake.log
       # Where register and publish read the item schemas this exchange serves.
       SIGNALS_API_URL: http://signals-api:2742
-      # Purge target. With signals-search running (--profile search):
-      # http://signals-search-api:3100. Unset: the purge goes to the stub.
-      SIGNALS_SEARCH_URL: ${EXCHANGE_SIGNALS_SEARCH_URL:-http://exchange-stub-upstream:8080}
+      # Purge target: this stack's signals-search.
+      SIGNALS_SEARCH_URL: *search-url
       # The purge is sent with the Adapter's Keycloak token, never an API key.
-      KEYCLOAK_TOKEN_URL: ${EXCHANGE_KEYCLOAK_TOKEN_URL:-http://keycloak:8080/realms/bluedots/protocol/openid-connect/token}
-      EXCHANGE_ADAPTER_CLIENT_SECRET: ${EXCHANGE_ADAPTER_CLIENT_SECRET:-not-set}
+      KEYCLOAK_TOKEN_URL: *token-url
+      EXCHANGE_ADAPTER_CLIENT_SECRET: *adapter-secret
     volumes:
       - exchange-tls:/tls:ro
       - exchange-well-known:/srv/pub
@@ -261,6 +317,7 @@ services:
   # finds the published descriptor and does nothing; publishing again is done
   # from the aggregator console. Retries while the registry is still starting.
   exchange-init:
+    profiles: ["exchange"]
     image: exchange-federation:dev
     build:
       context: ./federation
@@ -285,14 +342,14 @@ services:
       signals-api:
         condition: service_healthy
 
+# The stack's own; docker-compose.peer.yml makes both shared for the demo.
 networks:
   exchanges:
-    name: bluedots-exchanges
-    external: true
 
 volumes:
   exchange-tls:
-    name: bluedots-exchange-tls
-    external: true
+  exchange-config:
+  # The signing keys (OpenBao's data, its unseal key and root token; local only).
+  exchange-vault-data:
   exchange-well-known:
   exchange-handshake-log:

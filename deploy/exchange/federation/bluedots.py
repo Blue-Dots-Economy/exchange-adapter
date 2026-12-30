@@ -309,6 +309,13 @@ def cmd_register(args):
         print(f"registered {network_id}")
     else:
         print(f"{network_id} is already registered")
+        if [k.get("key") for k in h.signing_keys(held.get("keys"))] != [public]:
+            # The key store was reset (a new keyset) while the registry kept the
+            # old entry: other exchanges hold the old key, so nothing would verify.
+            raise h.FederationError(
+                f"the registry holds a different signing key for {network_id} than the key "
+                f"store does (the key store was reset). Start this exchange afresh: drop the "
+                f"registry database and start again, then connect to other exchanges again")
     h.stored_as_written(registry, network_id, kid, public)
     print(f"  signing key id {kid}")
 
@@ -465,10 +472,20 @@ def check_source_packs(args, entries):
                 f"state that it age-gates {scope[0]}/{scope[1]} (ageGatedDomains in its descriptor)")
 
 
+def published_kids(out):
+    """The key ids in our published jwks.json, or none when it is missing."""
+    path = pathlib.Path(out) / ".well-known" / "jwks.json"
+    if not path.is_file():
+        return []
+    return [k.get("kid") for k in json.loads(path.read_text()).get("keys", [])]
+
+
 def cmd_init(args):
     """First start (R2.6): register this exchange, then publish it once. Run by
     the deployment's init container on every start; once a descriptor is
-    published it does nothing more, so a restart never raises the revision.
+    published with the key in the key store it does nothing more, so a restart
+    never raises the revision. A descriptor with another key (the key store was
+    reset) is published again.
     Publishing again (a new schema, another projection TTL) is done from the
     aggregator console."""
     cmd_register(args)
@@ -476,8 +493,11 @@ def cmd_init(args):
     descriptor = pathlib.Path(out) / ".well-known" / pathlib.PurePosixPath(h.WELL_KNOWN_DESCRIPTOR).name
     held = h.last_published_revision(descriptor)
     if held > 0:
-        print(f"{exchange_id()} is already published at revision {held}; nothing to do")
-        return None
+        if vault_keyset(exchange_id())["uniqueKeyID"] in published_kids(out):
+            print(f"{exchange_id()} is already published at revision {held}; nothing to do")
+            return None
+        # The key store was reset since: the documents name a key nobody holds.
+        print(f"{exchange_id()}: the published documents carry another signing key; publishing again")
     ttl = os.environ.get("EXCHANGE_PROJECTION_TTL", "7200").strip()
     return cmd_publish(argparse.Namespace(
         network_id=None, registry_url=None, registry_timeout=30, out=out, revision=None, keys=None,
