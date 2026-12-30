@@ -25,6 +25,42 @@ func decodeConfig(t *testing.T, path string) Config {
 	return cfg
 }
 
+// renderExchangeConfig fills in deploy/exchange/config/exchange.yaml as the
+// exchange-config step of deploy/exchange/docker-compose.yml does (only the
+// EXCHANGE_* names it lists), with the local defaults for exchange <name>, and
+// returns the path of the result.
+func renderExchangeConfig(t *testing.T, name string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "deploy", "exchange", "config", "exchange.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := map[string]string{
+		"EXCHANGE_ID":                 "exchange-" + name + ".local",
+		"EXCHANGE_NAME":               "Exchange " + strings.ToUpper(name),
+		"EXCHANGE_REDIS_ADDR":         "redis:6379",
+		"EXCHANGE_OPERATOR_ISSUER":    "http://localhost:8080/realms/bluedots",
+		"EXCHANGE_OPERATOR_JWKS_URL":  "http://keycloak:8080/realms/bluedots/protocol/openid-connect/certs",
+		"EXCHANGE_KEYCLOAK_TOKEN_URL": "http://keycloak:8080/realms/bluedots/protocol/openid-connect/token",
+		"EXCHANGE_SIGNALS_SEARCH_URL": "http://signals-search-api:3100",
+		"EXCHANGE_PEER_URL":           "https://peer.invalid",
+	}
+	rendered := os.Expand(string(raw), func(key string) string {
+		if v, ok := values[key]; ok {
+			return v
+		}
+		return "${" + key + "}"
+	})
+	if strings.Contains(rendered, "${EXCHANGE_") {
+		t.Fatalf("exchange.yaml names a value the exchange-config step does not fill in")
+	}
+	path := filepath.Join(t.TempDir(), "exchange-"+name+".yaml")
+	if err := os.WriteFile(path, []byte(rendered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func moduleNamed(t *testing.T, cfg Config, name string) int {
 	t.Helper()
 	for i, m := range cfg.Modules {
@@ -66,13 +102,12 @@ func wantToken(t *testing.T, where string, settings map[string]string, clientIDK
 	}
 }
 
-// The two exchange configs decode, carry the receiver chain and the action
-// entry, and give every call to a signals service the token settings (R2.1-R2.3
-// W3, W9, K4).
+// The exchange config template, filled in for exchanges A and B, decodes,
+// carries the receiver chain and the action entry, and gives every call to a
+// signals service the token settings (R2.1-R2.3 W3, W9, K4; R2.6 S4).
 func TestExchangeConfigsCarryTheActionModules(t *testing.T) {
 	for _, name := range []string{"a", "b"} {
-		path := filepath.Join("..", "..", "deploy", "exchange", "config", "exchange-"+name+".yaml")
-		cfg := decodeConfig(t, path)
+		cfg := decodeConfig(t, renderExchangeConfig(t, name))
 		own := "exchange-" + name + ".local"
 
 		recv := cfg.Modules[moduleNamed(t, cfg, "exchangeReceiver")].Handler
