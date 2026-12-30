@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,6 +22,9 @@ const (
 	maxSearchAnswerBytes  = 1 << 20
 	searchErrorBodyPrefix = 300
 )
+
+// ErrTooLarge is signals-search refusing a page as larger than it accepts (413).
+var ErrTooLarge = errors.New("page too large for signals-search")
 
 // SearchPublish is one signals-search publish call. Records is never nil, so an
 // empty page is sent as [] rather than null.
@@ -118,6 +122,9 @@ func (p *SearchPublisher) Publish(ctx context.Context, req SearchPublish) (Searc
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxSearchAnswerBytes))
 	if err != nil {
 		return SearchResult{}, fmt.Errorf("signals-search publish: reading the answer: %w", err)
+	}
+	if res.StatusCode == http.StatusRequestEntityTooLarge {
+		return SearchResult{}, fmt.Errorf("signals-search publish answered %s: %w", res.Status, ErrTooLarge)
 	}
 	if res.StatusCode != http.StatusOK {
 		return SearchResult{}, fmt.Errorf("signals-search publish answered %s: %.*s", res.Status, searchErrorBodyPrefix, raw)

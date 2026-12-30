@@ -117,3 +117,16 @@ func TestSearchPublishRefusalIsAnError(t *testing.T) {
 		t.Errorf("err = %v, want the refusal", err)
 	}
 }
+
+func TestSearchPublishTooLargeIsMarked(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+	}))
+	defer srv.Close()
+	_, err := NewSearchPublisher(srv.URL, &fakeToken{value: "k"}, time.Second).Publish(context.Background(), SearchPublish{})
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("Publish() error = %v, want ErrTooLarge", err)
+	}
+}

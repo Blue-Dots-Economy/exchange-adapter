@@ -163,14 +163,7 @@ func (c *networkCrawl) syncScope(ctx context.Context, network model.AdmittedNetw
 			}
 			tally.pages++
 			sent += len(records)
-			req := run
-			req.Records = records
-			res, err := c.records.Publish(ctx, req)
-			if err != nil {
-				return err
-			}
-			c.published(ctx, network.ID, &tally, res)
-			return nil
+			return c.publishRecords(ctx, network.ID, &tally, run, records)
 		})
 		if err != nil {
 			c.log.ErrorContext(ctx, "catalogcrawler: sync stopped; nothing deleted, published records stay until they expire",
@@ -187,6 +180,17 @@ func (c *networkCrawl) syncScope(ctx context.Context, network model.AdmittedNetw
 		return
 	}
 
+	// signals-search deletes only for a run it knows from an earlier page. An
+	// exchange that now holds none would never be known, and every copy of its
+	// withdrawn records would stay until it expires; an empty page opens the run.
+	if tally.pages == 0 {
+		if err := c.publishRecords(ctx, network.ID, &tally, run, []json.RawMessage{}); err != nil {
+			c.log.ErrorContext(ctx, "catalogcrawler: opening the sync failed; nothing deleted",
+				"networkId", network.ID, "schemaPack", schemaPack, "syncRunId", run.SyncRunID, "error", err)
+			return
+		}
+	}
+
 	final := run
 	final.Complete = true
 	res, err := c.records.Publish(ctx, final)
@@ -200,6 +204,29 @@ func (c *networkCrawl) syncScope(ctx context.Context, network model.AdmittedNetw
 		"networkId", network.ID, "schemaPack", schemaPack, "syncRunId", run.SyncRunID,
 		"pages", tally.pages, "accepted", tally.accepted, "unchanged", tally.unchanged,
 		"deleted", tally.deleted, "rejected", tally.rejected, "skipped", tally.skipped)
+}
+
+// publishRecords publishes one page of a run. A page signals-search refuses as too
+// large is sent again as two halves; a single record it refuses stops the run.
+func (c *networkCrawl) publishRecords(ctx context.Context, networkID string, tally *syncTally,
+	run sink.SearchPublish, records []json.RawMessage) error {
+	req := run
+	req.Records = records
+	res, err := c.records.Publish(ctx, req)
+	if errors.Is(err, sink.ErrTooLarge) && len(records) > 1 {
+		half := len(records) / 2
+		c.log.WarnContext(ctx, "catalogcrawler: page too large for signals-search, sent in halves",
+			"networkId", networkID, "syncRunId", run.SyncRunID, "records", len(records))
+		if err := c.publishRecords(ctx, networkID, tally, run, records[:half]); err != nil {
+			return err
+		}
+		return c.publishRecords(ctx, networkID, tally, run, records[half:])
+	}
+	if err != nil {
+		return err
+	}
+	c.published(ctx, networkID, tally, res)
+	return nil
 }
 
 // requiredRecordText are the fields signals-search refuses a whole page
