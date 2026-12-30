@@ -109,7 +109,16 @@ type Service struct {
 	// Sample asks a peer for one record of a pack, as a sync does (M3). Nil
 	// means no live sample can be taken.
 	Sample SampleFunc
+	// SyncNow starts a sync of one exchange now, due or not, in the
+	// background (the crawler's SyncNow). Nil means this Adapter does not sync.
+	SyncNow func(exchangeID string) error
 }
+
+// What SyncNow answers when it cannot start a sync.
+var (
+	ErrSyncOff  = errors.New("syncing other exchanges is not enabled on this Adapter")
+	ErrSyncBusy = errors.New("a sync is already running; try again when it ends")
+)
 
 func (s *Service) now() time.Time {
 	if s.Now != nil {
@@ -501,6 +510,36 @@ func (s *Service) Suspend(ctx context.Context, actor, id string) (int, error) {
 	deleted, err := s.purgeIfSource(ctx, e)
 	s.record(ctx, event{exchange: id, action: "suspend", actor: actor, before: statusActive, after: statusSuspended, err: err})
 	return deleted, err
+}
+
+// Sync starts a sync of the records we copy from an active peer now, without
+// waiting for its interval. It returns once the sync has started.
+func (s *Service) Sync(ctx context.Context, actor, id string) error {
+	e, err := s.peerEntry(ctx, id)
+	if err != nil {
+		return err
+	}
+	if e["status"] != statusActive {
+		return conflict("%s is %v, not active", id, e["status"])
+	}
+	if _, ok := asRecord(e["federationRole"])[directionSource]; !ok {
+		return conflict("we copy no records from %s", id)
+	}
+	if s.SyncNow == nil {
+		return fail(http.StatusNotFound, "SYNC_OFF", "%s", ErrSyncOff.Error())
+	}
+	err = s.SyncNow(id)
+	s.record(ctx, event{exchange: id, action: "sync", actor: actor, err: err})
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, ErrSyncBusy):
+		return fail(http.StatusConflict, "SYNC_RUNNING", "%s", ErrSyncBusy.Error())
+	case errors.Is(err, ErrSyncOff):
+		return fail(http.StatusNotFound, "SYNC_OFF", "%s", ErrSyncOff.Error())
+	default:
+		return fail(http.StatusServiceUnavailable, "SYNC_UNAVAILABLE", "%s", err.Error())
+	}
 }
 
 // Resume restores a suspended peer's agreement.

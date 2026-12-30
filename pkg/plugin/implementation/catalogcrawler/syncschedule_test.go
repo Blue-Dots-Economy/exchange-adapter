@@ -128,11 +128,11 @@ func TestTheSyncEndpointAnswers(t *testing.T) {
 		want   int
 	}{
 		"started":  {stubSyncer{}, http.MethodPost, `{"exchangeId":"b.local"}`, http.StatusAccepted},
-		"busy":     {stubSyncer{errSyncBusy}, http.MethodPost, `{"exchangeId":"b.local"}`, http.StatusConflict},
-		"off":      {stubSyncer{errSyncOff}, http.MethodPost, `{"exchangeId":"b.local"}`, http.StatusNotFound},
+		"busy":     {stubSyncer{ErrSyncBusy}, http.MethodPost, `{"exchangeId":"b.local"}`, http.StatusConflict},
+		"off":      {stubSyncer{ErrSyncOff}, http.MethodPost, `{"exchangeId":"b.local"}`, http.StatusNotFound},
 		"no crawl": {nil, http.MethodPost, `{"exchangeId":"b.local"}`, http.StatusNotFound},
 		"no id":    {stubSyncer{}, http.MethodPost, `{}`, http.StatusBadRequest},
-		"stopped":  {stubSyncer{errSyncStopped}, http.MethodPost, `{"exchangeId":"b.local"}`, http.StatusServiceUnavailable},
+		"stopped":  {stubSyncer{ErrSyncStopped}, http.MethodPost, `{"exchangeId":"b.local"}`, http.StatusServiceUnavailable},
 		"get":      {stubSyncer{}, http.MethodGet, ``, http.StatusMethodNotAllowed},
 	} {
 		rec := httptest.NewRecorder()
@@ -148,18 +148,18 @@ func TestRunNowIsRefusedWhilePassRuns(t *testing.T) {
 
 	c := &crawlerImpl{crawl: &networkCrawl{log: quietLog()}, sched: NewScheduler(crawlmanager.Params{}, SchedulerConfig{}, quietLog())}
 	c.crawl.running = true
-	if err := c.SyncNow("b.local"); !errors.Is(err, errSyncBusy) {
-		t.Errorf("SyncNow() = %v, want errSyncBusy", err)
+	if err := c.SyncNow("b.local"); !errors.Is(err, ErrSyncBusy) {
+		t.Errorf("SyncNow() = %v, want ErrSyncBusy", err)
 	}
 	c.crawl.running = false
-	if err := c.SyncNow("b.local"); !errors.Is(err, errSyncStopped) {
-		t.Errorf("SyncNow() on a stopped scheduler = %v, want errSyncStopped", err)
+	if err := c.SyncNow("b.local"); !errors.Is(err, ErrSyncStopped) {
+		t.Errorf("SyncNow() on a stopped scheduler = %v, want ErrSyncStopped", err)
 	}
 	if c.crawl.running {
 		t.Error("a refused run-now left the pass claimed")
 	}
-	if err := (&crawlerImpl{}).SyncNow("b.local"); !errors.Is(err, errSyncOff) {
-		t.Errorf("SyncNow() with federation off = %v, want errSyncOff", err)
+	if err := (&crawlerImpl{}).SyncNow("b.local"); !errors.Is(err, ErrSyncOff) {
+		t.Errorf("SyncNow() with federation off = %v, want ErrSyncOff", err)
 	}
 }
 

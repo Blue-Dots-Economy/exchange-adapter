@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -263,6 +264,20 @@ func run(ctx context.Context, configPath string) error {
 		// instance, so neither is available unless the background crawler
 		// itself is configured.
 		catalogcrawler.RegisterHandler(crawler)
+		// The Operator's sync (POST /exchanges/{id}/sync) starts the same
+		// on-demand sync as /crawl/sync, on this running crawler.
+		if syncer, ok := crawler.(interface{ SyncNow(string) error }); ok {
+			handshake.SyncNow = func(exchangeID string) error {
+				err := syncer.SyncNow(exchangeID)
+				switch {
+				case errors.Is(err, catalogcrawler.ErrSyncBusy):
+					return handshake.ErrSyncBusy
+				case errors.Is(err, catalogcrawler.ErrSyncOff):
+					return handshake.ErrSyncOff
+				}
+				return err
+			}
+		}
 	}
 
 	// Initialize HTTP server.

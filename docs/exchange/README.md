@@ -254,7 +254,7 @@ curl -s -X POST localhost:8092/crawl/sync -H 'Content-Type: application/json' \
   -d '{"exchangeId":"exchange-b.local"}'     # 202 started; 409 while a sync runs
 ```
 
-`/crawl/` is on the adapter's internal port only, never on the front door.
+`/crawl/` is on the adapter's internal port only, never on the front door. A network admin starts the same sync with **Sync now** in the aggregator console (Operator API `POST /exchange/v1/operator/exchanges/{id}/sync`).
 
 `exchangeSync` takes `signalsSearchUrl`, the token settings above and
 `timeoutSeconds` (default 10). Locally both read the client secret from

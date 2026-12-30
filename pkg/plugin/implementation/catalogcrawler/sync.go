@@ -13,10 +13,11 @@ import (
 	"github.com/beckn-one/beckn-onix/pkg/log"
 )
 
+// What SyncNow answers when it cannot start a sync.
 var (
-	errSyncOff     = errors.New("syncing other exchanges is not enabled (federationEnabled)")
-	errSyncBusy    = errors.New("a sync is already running; try again when it ends")
-	errSyncStopped = errors.New("the crawler is not running")
+	ErrSyncOff     = errors.New("syncing other exchanges is not enabled (federationEnabled)")
+	ErrSyncBusy    = errors.New("a sync is already running; try again when it ends")
+	ErrSyncStopped = errors.New("the crawler is not running")
 )
 
 // syncNower is what /crawl/sync needs from the Crawler.
@@ -28,10 +29,10 @@ type syncNower interface {
 // lifecycle. Refused while another pass runs, so passes never overlap.
 func (c *crawlerImpl) SyncNow(exchangeID string) error {
 	if c.crawl == nil {
-		return errSyncOff
+		return ErrSyncOff
 	}
 	if !c.crawl.claimNow() {
-		return errSyncBusy
+		return ErrSyncBusy
 	}
 	started := c.sched.RunOnce(func(ctx context.Context) {
 		defer c.crawl.release()
@@ -41,7 +42,7 @@ func (c *crawlerImpl) SyncNow(exchangeID string) error {
 	})
 	if !started {
 		c.crawl.release()
-		return errSyncStopped
+		return ErrSyncStopped
 	}
 	return nil
 }
@@ -72,13 +73,13 @@ func newSyncHandler(syncer syncNower) http.Handler {
 		}
 		id := strings.TrimSpace(req.ExchangeID)
 		if syncer == nil {
-			reply(http.StatusNotFound, map[string]string{"error": errSyncOff.Error()})
+			reply(http.StatusNotFound, map[string]string{"error": ErrSyncOff.Error()})
 			return
 		}
 		switch err := syncer.SyncNow(id); {
-		case errors.Is(err, errSyncOff):
+		case errors.Is(err, ErrSyncOff):
 			reply(http.StatusNotFound, map[string]string{"error": err.Error()})
-		case errors.Is(err, errSyncBusy):
+		case errors.Is(err, ErrSyncBusy):
 			reply(http.StatusConflict, map[string]string{"error": err.Error()})
 		case err != nil:
 			reply(http.StatusServiceUnavailable, map[string]string{"error": err.Error()})

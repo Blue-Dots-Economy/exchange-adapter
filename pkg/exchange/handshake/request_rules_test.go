@@ -587,7 +587,7 @@ func TestRegistrySchemaEnums(t *testing.T) {
 	if got := enumOf(t, "HandshakeRequest.json", "HandshakeRequest", "state"); !has(got, stateWithdrawn, statePending, stateGranted, stateDenied, stateExpired) {
 		t.Errorf("HandshakeRequest.state: %v", got)
 	}
-	if got := enumOf(t, "HandshakeEvent.json", "HandshakeEvent", "action"); !has(got, "withdraw", "withdrawn_received", "mappings", "resend") {
+	if got := enumOf(t, "HandshakeEvent.json", "HandshakeEvent", "action"); !has(got, "withdraw", "withdrawn_received", "mappings", "resend", "sync") {
 		t.Errorf("HandshakeEvent.action: %v", got)
 	}
 }

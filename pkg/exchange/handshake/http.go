@@ -42,6 +42,11 @@ func detached(r *http.Request) (*http.Request, context.CancelFunc) {
 // this package. Left nil, a mapping can be tried only on a pasted sample.
 var NewSampler func(ctx context.Context, exchangeID string, keys Keys, timeout time.Duration) (SampleFunc, error)
 
+// SyncNow starts a sync of one exchange now. It is set by the Adapter's main
+// once the crawler runs, for the same reason as NewSampler; nil means this
+// Adapter does not sync, and the Operator's sync is refused.
+var SyncNow func(exchangeID string) error
+
 // NewOperatorHandler serves the Operator APIs under the module's path
 // (/exchange/v1/operator/), behind the Operator token check.
 func NewOperatorHandler(ctx context.Context, mgr handler.PluginManager, cfg *handler.Config, _ string) (http.Handler, error) {
@@ -54,6 +59,7 @@ func NewOperatorHandler(ctx context.Context, mgr handler.PluginManager, cfg *han
 		return nil, err
 	}
 	svc.Publisher = newPublisher(cfg.Settings)
+	svc.SyncNow = SyncNow
 	if NewSampler != nil {
 		if svc.Sample, err = NewSampler(ctx, cfg.SubscriberID, svc.Keys, 15*time.Second); err != nil {
 			return nil, err
@@ -124,6 +130,10 @@ func OperatorRoutes(svc *Service, base string) http.Handler {
 	route("POST /exchanges/{id}/suspend", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
 		n, err := svc.Suspend(r.Context(), Actor(r.Context()), r.PathValue("id"))
 		return map[string]any{"status": statusSuspended, "deleted": n}, http.StatusOK, err
+	})
+	route("POST /exchanges/{id}/sync", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		err := svc.Sync(r.Context(), Actor(r.Context()), r.PathValue("id"))
+		return map[string]any{"status": "started"}, http.StatusAccepted, err
 	})
 	route("POST /exchanges/{id}/resume", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
 		err := svc.Resume(r.Context(), Actor(r.Context()), r.PathValue("id"))

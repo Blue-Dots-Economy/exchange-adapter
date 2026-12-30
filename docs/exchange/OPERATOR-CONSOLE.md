@@ -166,13 +166,16 @@ A request you sent that is still Pending shows two buttons in **Requests**.
 **Resend** on a request (a sent request, an answer, or a withdrawal) tries the
 delivery again when the other exchange was unreachable.
 
-### Suspend, resume, remove
+### Sync now, suspend, resume, remove
 
 | Action | Console (**Exchange** → **Open**) | aggregator API | Effect |
 |---|---|---|---|
+| Sync now | **Sync now** (active exchanges we copy from) | `POST /v1/exchange/exchanges/{id}/sync` | Copies its records now, without waiting for the next scheduled sync. Recorded in its history |
 | Suspend | **Suspend**, confirm | `POST /v1/exchange/exchanges/{id}/suspend` | All traffic with it stops; records copied from it are deleted. The agreement is kept |
 | Resume | **Resume** | `POST /v1/exchange/exchanges/{id}/resume` | Traffic resumes; records are copied again at the next sync |
 | Remove | **Remove**, confirm | `DELETE /v1/exchange/exchanges/{id}` | Agreement and copied records deleted. Connecting again needs a new request |
+
+**Sync now** returns once the sync has started; copies appear as each page is stored. One sync runs at a time across all exchanges: while one runs, **Sync now** answers that a sync is already running.
 
 The other exchange's Adapter stops or resumes once its cached registry lookup
 expires (`cacheTTL`, 60 s by default). The other exchange is not told.
@@ -220,6 +223,7 @@ short message with the error under **Details**. API:
 | `GET /v1/exchange/exchanges/{id}` | One peer, plus `keyFingerprint` and `descriptorRevision` |
 | `POST /v1/exchange/exchanges/preview` | The other exchange's verified documents and this exchange's own schemas |
 | `POST /v1/exchange/exchanges` | `201`, the outgoing request |
+| `POST /v1/exchange/exchanges/{id}/sync` | `202 {status: "started"}`; `409 EXCHANGE_SYNC_RUNNING` while a sync runs; `409` for a suspended exchange or one we copy nothing from |
 | `POST /v1/exchange/exchanges/{id}/suspend`, `/resume` | `{status, deleted}` |
 | `PUT /v1/exchange/exchanges/{id}/mappings` | The peer, with the new mappings |
 | `DELETE /v1/exchange/exchanges/{id}` | `{status: "absent", deleted}` |
@@ -240,7 +244,7 @@ called only by the aggregator API.
 | aggregator error | Meaning |
 |---|---|
 | `404 NOT_FOUND` | No `exchange.operate`, or no Adapter configured |
-| `400`, `404`, `409`, `410` `EXCHANGE_*` | The Adapter refused the change; its message is shown. Named ones: `EXCHANGE_MAPPING_INVALID` (400, the errors in `fields.errors`), `EXCHANGE_NO_SAMPLE` (409), `EXCHANGE_PACKS_ALREADY_GRANTED` and `EXCHANGE_REQUEST_PENDING` (409, the packs in `fields.packs`), `EXCHANGE_NOT_PENDING` (409) |
+| `400`, `404`, `409`, `410` `EXCHANGE_*` | The Adapter refused the change; its message is shown. Named ones: `EXCHANGE_MAPPING_INVALID` (400, the errors in `fields.errors`), `EXCHANGE_NO_SAMPLE` (409), `EXCHANGE_PACKS_ALREADY_GRANTED` and `EXCHANGE_REQUEST_PENDING` (409, the packs in `fields.packs`), `EXCHANGE_NOT_PENDING` (409), `EXCHANGE_SYNC_RUNNING` (409) |
 | `502 EXCHANGE_PEER_FAILED` | The other exchange's documents could not be fetched or verified |
 | `502 EXCHANGE_ADAPTER_AUTH_FAILED` | The Adapter refused the aggregator API's token |
 | `502 EXCHANGE_ADAPTER_UNAVAILABLE` | The Adapter did not answer in time, or could not be reached |
