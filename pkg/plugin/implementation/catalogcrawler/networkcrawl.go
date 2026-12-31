@@ -61,6 +61,9 @@ type networkCrawl struct {
 	records recordSink
 	// mapper converts records through an agreed mapping file.
 	mapper definition.Mapper
+	// guard checks the schemas behind each agreed pack before a sync, and
+	// judges each pack's run (R2.7). Nil syncs every pack, as before.
+	guard SchemaGuard
 	// caller is asker when it is the real one, so keys can be handed to it.
 	caller       *networkCaller
 	registry     networkRegistry

@@ -278,6 +278,13 @@ func run(ctx context.Context, configPath string) error {
 				return err
 			}
 		}
+		// Each sync checks the schemas behind an exchange's agreed packs through
+		// the Operator module's Service (R2.7), built with the server below.
+		if guarded, ok := crawler.(interface {
+			UseSchemaGuard(catalogcrawler.SchemaGuard)
+		}); ok {
+			guarded.UseSchemaGuard(operatorGuard{})
+		}
 	}
 
 	// Initialize HTTP server.
@@ -388,4 +395,23 @@ func init() {
 		}
 		return s.Sample, nil
 	}
+}
+
+// operatorGuard checks schemas through handshake.Guard, read at each sync: the
+// Operator module that sets it is built after the crawler starts. Without one
+// (no Operator module on this Adapter) every pack syncs, as before R2.7.
+type operatorGuard struct{}
+
+func (operatorGuard) Gate(ctx context.Context, network model.AdmittedNetwork) (map[string]bool, error) {
+	if handshake.Guard == nil {
+		return nil, nil
+	}
+	return handshake.Guard.Gate(ctx, network)
+}
+
+func (operatorGuard) Report(ctx context.Context, networkID, pack string, seen, failed int) bool {
+	if handshake.Guard == nil {
+		return false
+	}
+	return handshake.Guard.Report(ctx, networkID, pack, seen, failed)
 }

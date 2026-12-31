@@ -47,6 +47,14 @@ func (c *crawlerImpl) SyncNow(exchangeID string) error {
 	return nil
 }
 
+// UseSchemaGuard has each sync check the schemas behind an exchange's agreed
+// packs first (R2.7). A crawler that does not sync other exchanges ignores it.
+func (c *crawlerImpl) UseSchemaGuard(g SchemaGuard) {
+	if c.crawl != nil {
+		c.crawl.guard = g
+	}
+}
+
 type syncRequest struct {
 	ExchangeID string `json:"exchangeId"`
 }

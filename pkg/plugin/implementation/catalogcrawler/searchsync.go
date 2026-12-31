@@ -29,17 +29,40 @@ type recordSink interface {
 	Publish(ctx context.Context, req sink.SearchPublish) (sink.SearchResult, error)
 }
 
+// SchemaGuard checks the schemas behind an exchange's agreed packs (R2.7).
+type SchemaGuard interface {
+	// Gate returns the packs that must not sync this run. An error syncs none.
+	Gate(ctx context.Context, network model.AdmittedNetwork) (map[string]bool, error)
+	// Report gives one pack's run: records read and records that failed. True
+	// means the pack is now paused and the run must not be closed.
+	Report(ctx context.Context, networkID, pack string, seen, failed int) bool
+}
+
 // syncTally counts one pack's run for its log line.
 type syncTally struct {
 	pages, accepted, unchanged, deleted, rejected, skipped int
+	// invalid counts the rejections our schema made: a mapping or schema fault.
+	invalid int
 }
+
+// Rejections that mean a record does not fit our schema, as opposed to one
+// that is retired or out of scope.
+var schemaRejections = map[string]bool{"SCHEMA_INVALID": true, "INVALID_FIELDS": true}
 
 func (t *syncTally) add(res sink.SearchResult) {
 	t.accepted += res.Accepted
 	t.unchanged += res.Unchanged
 	t.deleted += res.Deleted
 	t.rejected += len(res.Rejected)
+	for _, r := range res.Rejected {
+		if schemaRejections[r.Reason] {
+			t.invalid++
+		}
+	}
 }
+
+// packRun counts what one pack's records did in a run, for the guard.
+type packRun struct{ seen, failed int }
 
 // published counts a publish's answer and logs each record signals-search
 // refused, with its reason, so a rejection can be traced from the log alone.
@@ -113,8 +136,20 @@ func (c *networkCrawl) syncSources(ctx context.Context, network model.AdmittedNe
 			"networkId", network.ID, "projectionTtl", network.ProjectionTTL)
 		return
 	}
+	var hold map[string]bool
+	if c.guard != nil {
+		var err error
+		if hold, err = c.guard.Gate(ctx, network); err != nil {
+			c.log.ErrorContext(ctx, "catalogcrawler: the schema check failed; exchange not synced, nothing deleted",
+				"networkId", network.ID, "error", err)
+			return
+		}
+	}
 	var order []model.ItemScope
 	byScope := map[model.ItemScope][]sourcePack{}
+	// A scope holding a pack that is held back is synced without closing, so
+	// the held pack's copies are not deleted; they stay until they expire.
+	keepOpen := map[model.ItemScope]bool{}
 	for _, pack := range packs {
 		pack = strings.TrimSpace(pack)
 		if pack == "" {
@@ -124,21 +159,28 @@ func (c *networkCrawl) syncSources(ctx context.Context, network model.AdmittedNe
 		if !ok {
 			continue
 		}
+		if hold[pack] {
+			c.log.WarnContext(ctx, "catalogcrawler: a pack's sync is paused or its schema unreadable; not synced, nothing deleted",
+				"networkId", network.ID, "schemaPack", pack)
+			keepOpen[resolved.scope] = true
+			continue
+		}
 		if _, seen := byScope[resolved.scope]; !seen {
 			order = append(order, resolved.scope)
 		}
 		byScope[resolved.scope] = append(byScope[resolved.scope], resolved)
 	}
 	for _, scope := range order {
-		c.syncScope(ctx, network, scope, byScope[scope])
+		c.syncScope(ctx, network, scope, byScope[scope], keepOpen[scope])
 	}
 }
 
 // syncScope copies the packs stored under one scope in one run. A walk,
 // publish or mapping file that fails stops the run without complete, so
 // nothing is deleted; what was published stays until it expires. So does a
-// run that skipped every record it was given.
-func (c *networkCrawl) syncScope(ctx context.Context, network model.AdmittedNetwork, scope model.ItemScope, packs []sourcePack) {
+// run that skipped every record it was given, one with keepOpen set, and one
+// whose pack the guard paused on its failures.
+func (c *networkCrawl) syncScope(ctx context.Context, network model.AdmittedNetwork, scope model.ItemScope, packs []sourcePack, keepOpen bool) {
 	names := make([]string, len(packs))
 	for i, p := range packs {
 		names[i] = p.pack
@@ -153,23 +195,47 @@ func (c *networkCrawl) syncScope(ctx context.Context, network model.AdmittedNetw
 	}
 	var tally syncTally
 	sent := 0
+	runs := make([]packRun, len(packs))
 
-	for _, p := range packs {
+	for i, p := range packs {
 		err := c.asker.discover(ctx, network.ForSourcePack(p.pack), c.intent, func(page []json.RawMessage) error {
 			records, skipped, err := recordsFor(page, scope, p.schemaURL, p.convert)
 			tally.skipped += skipped
+			runs[i].seen += len(page)
+			runs[i].failed += skipped
 			if err != nil {
 				return err
 			}
 			tally.pages++
 			sent += len(records)
-			return c.publishRecords(ctx, network.ID, &tally, run, records)
+			invalid := tally.invalid
+			err = c.publishRecords(ctx, network.ID, &tally, run, records)
+			runs[i].failed += tally.invalid - invalid
+			return err
 		})
 		if err != nil {
 			c.log.ErrorContext(ctx, "catalogcrawler: sync stopped; nothing deleted, published records stay until they expire",
 				"networkId", network.ID, "schemaPack", p.pack, "syncRunId", run.SyncRunID, "error", err)
 			return
 		}
+	}
+
+	// The guard judges each pack on its records (5 % rule); a pack it pauses
+	// keeps its copies, so the run is not closed.
+	if c.guard != nil {
+		for i, p := range packs {
+			if c.guard.Report(ctx, network.ID, p.pack, runs[i].seen, runs[i].failed) {
+				c.log.ErrorContext(ctx, "catalogcrawler: a pack's sync paused on its failures; sync not closed, nothing deleted",
+					"networkId", network.ID, "schemaPack", p.pack, "seen", runs[i].seen, "failed", runs[i].failed)
+				keepOpen = true
+			}
+		}
+	}
+	if keepOpen {
+		c.log.InfoContext(ctx, "catalogcrawler: exchange synced without closing; nothing deleted",
+			"networkId", network.ID, "schemaPack", schemaPack, "syncRunId", run.SyncRunID,
+			"pages", tally.pages, "accepted", tally.accepted, "rejected", tally.rejected, "skipped", tally.skipped)
+		return
 	}
 
 	// Every record skipped means a mapping or a record shape broke, not that the

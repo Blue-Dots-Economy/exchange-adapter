@@ -180,13 +180,42 @@ delivery again when the other exchange was unreachable.
 The other exchange's Adapter stops or resumes once its cached registry lookup
 expires (`cacheTTL`, 60 s by default). The other exchange is not told.
 
+### Schema changes and paused syncs
+
+Before each sync, the Adapter compares the schemas behind every pack we copy
+with the last good sync: the other exchange's schema, by the SHA-256 its signed
+descriptor lists, and ours, from signals.
+
+| Change | What happens |
+|---|---|
+| None | The pack syncs |
+| An optional field added, on either side | The pack syncs. When no more than 5 % of the run's records fail, the new schemas become the last good ones; History shows **Schema changed** |
+| A field the mapping reads removed, renamed or retyped, or a field our schema now requires | The pack is paused before it syncs; History shows **Sync paused** |
+| More than 5 % of a run's records fail (skipped by the mapping, or refused by our schema) | The run is not closed and the pack is paused; History shows **Sync paused** |
+| A newer version of the pack published by the other exchange | A note on the exchange page and **Schema changed** in History. Moving to it needs a new request |
+| The schema file does not match the hash its descriptor lists | The pack is not synced in that run, and is not paused |
+
+A paused pack is not synced, and the run it shares with other packs is not
+closed, so no copy is deleted; its copies stay until they expire. The other
+packs keep syncing. Without a mapping file a record is copied as it is, so a
+field of theirs counts as read when our schema has it.
+
+The exchange page shows a red box per paused pack: why it paused, the fields
+removed, retyped, added and now required on each side, **Fix mapping** (to the
+mappings), and **Resume sync**
+(`POST /v1/exchange/exchanges/{id}/packs/resume`, body `{schemaPack}`). Resume
+accepts the schemas it paused on; saving the pack's mappings does the same. The
+next sync tests them on its records and pauses the pack again if they still
+fail.
+
 ### One exchange: summary, data flow, history
 
 **Exchange** → **Open** on an exchange shows, from the top:
 
 | Part | Shows |
 |---|---|
-| Header | Name, status, id, descriptor revision, key fingerprint; **Suspend** or **Resume**, and **Remove** |
+| Header | Name, status, id, descriptor revision, key fingerprint; **Sync now**, **Suspend** or **Resume**, and **Remove** |
+| Paused syncs | A red box per paused pack, and a note per newer version; nothing when every pack syncs |
 | Summary tiles | **We copy** (packs), **They copy** (packs, or None), **Connected since**, **Mappings** (count) |
 | **Data flow** | One card per pack we copy: their pack, the mapping file (with **Copy mapping link**, or **No mapping file**), our schema (or **Stored as-is**), and **View** and **Edit** |
 | **History** | A timeline, below |
@@ -208,8 +237,9 @@ On the exchange page, **History**: a timeline with, per event, what happened
 (for example Connection requested, Request received, Request approved, Approved
 by <exchange>, Request rejected, Rejected by <exchange>, Mappings changed,
 Request withdrawn, Withdrawn by <exchange>, Suspended, Resumed, Removed,
-Published), who (the person, or `<exchange id> (message)` for a message from the
-other exchange), when, the status before and after, and for a failed action a
+Published, Sync started, Schema changed, Sync paused, Sync resumed), who (the
+person, `<exchange id> (message)` for a message from the other exchange, or
+**Automatic** for what the sync decided), when, the status before and after, and for a failed action a
 short message with the error under **Details**. API:
 `GET /v1/exchange/events?exchangeId={id}`.
 
@@ -220,10 +250,11 @@ short message with the error under **Details**. API:
 | Method and path | Result |
 |---|---|
 | `GET /v1/exchange/exchanges` | Peers: `id`, `name`, `status`, `source`, `requester`, `schemaMappings` |
-| `GET /v1/exchange/exchanges/{id}` | One peer, plus `keyFingerprint` and `descriptorRevision` |
+| `GET /v1/exchange/exchanges/{id}` | One peer, plus `keyFingerprint`, `descriptorRevision` and `schemaChecks`: per pack `schemaPack`, `state` (`ok` or `paused`), `reason` (`schema_changed` or `failures`), `diff` (`theirs`, `ours`: `added`, `removed`, `retyped`, `requiredAdded`), `breaking`, `seen`, `failed`, `checkedAt`, `newerPacks` |
 | `POST /v1/exchange/exchanges/preview` | The other exchange's verified documents and this exchange's own schemas |
 | `POST /v1/exchange/exchanges` | `201`, the outgoing request |
 | `POST /v1/exchange/exchanges/{id}/sync` | `202 {status: "started"}`; `409 EXCHANGE_SYNC_RUNNING` while a sync runs; `409` for a suspended exchange or one we copy nothing from |
+| `POST /v1/exchange/exchanges/{id}/packs/resume` | Body `{schemaPack}`. The peer; `409 EXCHANGE_CONFLICT` when the pack is not paused |
 | `POST /v1/exchange/exchanges/{id}/suspend`, `/resume` | `{status, deleted}` |
 | `PUT /v1/exchange/exchanges/{id}/mappings` | The peer, with the new mappings |
 | `DELETE /v1/exchange/exchanges/{id}` | `{status: "absent", deleted}` |
@@ -266,4 +297,6 @@ page to see the result.
 | A request is Expired | Not answered within 7 days | Send a new request |
 | **Send request** or **Save mappings** shows `The mapping does not check` | A mapping has errors | Fix the lines listed, **Check** again |
 | **Test on a sample record** asks for a sample | No live record: this exchange does not copy that pack from the other one yet | Paste one record of the other exchange as JSON and **Test with this sample** |
+| A pack shows **Sync of … is paused** | Its schema changed in a way that breaks the mapping, or too many records failed | Read the fields listed; fix the mapping (**Fix mapping**), or **Resume sync** to accept the change |
+| Nothing is copied and the log says `the schema check failed` | The other exchange's descriptor, or our registry, could not be read before the sync | Fix the cause; the next sync checks again. Nothing was deleted |
 | Suspend or remove shows `run the purge again` | signals-search did not delete the copies | Fix the search service, then `exchange-handshake purge --network-id <id>` |

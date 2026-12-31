@@ -17,14 +17,15 @@
         "requestId": { "type": "string" },
         "action": {
           "type": "string",
-          "enum": ["connect", "request_received", "approve", "reject", "accepted_received", "suspend", "resume", "mappings", "remove", "resend", "publish", "withdraw", "withdrawn_received", "sync"]
+          "enum": ["connect", "request_received", "approve", "reject", "accepted_received", "suspend", "resume", "mappings", "remove", "resend", "publish", "withdraw", "withdrawn_received", "sync", "schema_changed", "sync_paused", "sync_resumed"]
         },
-        "actor": { "description": "The Operator's username, or peer for a message from the other exchange.", "type": "string", "maxLength": 255 },
+        "actor": { "description": "The Operator's username, peer for a message from the other exchange, or sync for what the sync decided.", "type": "string", "maxLength": 255 },
         "statusBefore": { "type": "string" },
         "statusAfter": { "type": "string" },
         "schemaPacks": { "type": "array", "items": { "type": "string", "maxLength": 2000 } },
         "result": { "type": "string", "enum": ["ok", "error"] },
         "error": { "type": "string", "maxLength": 1000 },
+        "detail": { "description": "JSON text: why a pack's sync paused or its schema changed.", "type": "string", "maxLength": 4000 },
         "time": { "type": "string" }
       }
     },

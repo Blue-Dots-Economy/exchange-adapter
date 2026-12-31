@@ -5,7 +5,7 @@
 No network, no registry: the registry is a stub returning one entry.
 """
 
-import base64, copy, json, os, pathlib, sys, tempfile, unittest, uuid
+import base64, copy, hashlib, json, os, pathlib, sys, tempfile, unittest, urllib.parse, uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -17,6 +17,7 @@ NETWORK = "network-a.example.org"
 # The signing key's own osid: what a signature names, and what a verifier
 # matches when it walks a record's keys.
 KEY_OSID = "1-6b9f77c2-139a-4c26-a278-bbb73384ea8a"
+PEER_PACK = f"https://{NETWORK}/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml"
 # The entry's own osid. Nothing names a key by it.
 ENTRY_OSID = "1-dd2e40a3-8d4d-427e-bc77-266befb01d00"
 
@@ -35,7 +36,7 @@ class StubRegistry:
         return self.entry if participant_id == self.entry["participantId"] else None
 
     def schema_packs(self):
-        return ["https://openagrinet.github.io/network-specs/schema/MandiPrice/v0.1"]
+        return [PEER_PACK]
 
 
 class Base(unittest.TestCase):
@@ -70,6 +71,14 @@ class Base(unittest.TestCase):
         return {"alg": "ed25519", "status": "active", "validFrom": "2026-01-01T00:00:00Z",
                 "key": base64.b64encode(raw_public(private)).decode(), "osid": KEY_OSID, **extra}
 
+    def write_schema_files(self, packs):
+        """An attributes.yaml under self.dir for each pack, as bluedots.py writes them."""
+        for url in packs:
+            path = self.dir / urllib.parse.urlsplit(url).path.lstrip("/")
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({"$id": url}) + "\n")
+
     def publish(self, revision=1, **overrides):
         args = SimpleNamespace(
             network_id=NETWORK, registry_url="http://registry", registry_timeout=1,
@@ -77,6 +86,7 @@ class Base(unittest.TestCase):
             status="Active", projection_ttl=None, out=str(self.dir),
             keys=str(self.key_file))
         vars(args).update(overrides)
+        self.write_schema_files(StubRegistry().schema_packs())
         o.cmd_publish(args)
         well_known = self.dir / ".well-known"
         return (json.loads((well_known / "openagrinet").read_text()),
@@ -152,26 +162,34 @@ class Publish(Base):
         # The Adapter derives it the same way (exchangeenvelope.KeyID); this vector is shared.
         self.assertEqual(o.enc_kid(b"\x00" * 32), "enc-66687aadf862bd77")
 
-    def test_schema_packs_is_one_url_serving_the_list(self):
+    def test_the_descriptor_lists_each_schema_with_the_hash_of_its_file(self):
+        stale = self.dir / ".well-known" / "schema-packs.json"
+        stale.parent.mkdir(parents=True, exist_ok=True)
+        stale.write_text("{}")
         descriptor, _ = self.publish()
-        self.assertEqual(descriptor["schemaPacks"], f"https://{NETWORK}/.well-known/schema-packs.json")
-        served = json.loads((self.dir / ".well-known" / "schema-packs.json").read_text())
-        self.assertEqual(served, {"schemaPacks": StubRegistry().schema_packs()})
+        served = (self.dir / urllib.parse.urlsplit(PEER_PACK).path.lstrip("/")).read_bytes()
+        self.assertEqual(descriptor["schemas"], [{"itemType": "job_posting_1.0", "url": PEER_PACK,
+                                                  "sha256": hashlib.sha256(served).hexdigest()}])
+        self.assertNotIn("schemaPacks", descriptor)
+        self.assertFalse(stale.exists())
         for field in ("version", "networkId", "name", "operator", "revision", "status",
-                      "issuedAt", "operatingProfile", "schemaPacks", "services"):
+                      "issuedAt", "operatingProfile", "schemas", "services"):
             self.assertIn(field, descriptor)
         self.assertEqual(descriptor["operatingProfile"], ["OAN/v0.1", "Beckn/v2"])
+
+    def test_a_schema_without_its_file_is_not_published(self):
+        self.addCleanup(setattr, StubRegistry, "schema_packs", StubRegistry.schema_packs)
+        StubRegistry.schema_packs = lambda _self: [PEER_PACK.replace("job_posting_1.0", "job_posting_9.0")]
+        self.write_schema_files = lambda packs: None
+        with self.assertRaisesRegex(o.FederationError, "cannot be listed"):
+            self.publish()
+        self.assertFalse((self.dir / ".well-known" / "openagrinet").exists())
 
     def test_a_peer_reads_the_schema_packs_we_publish(self):
         self.publish()
         fetcher = o.Fetcher()
         fetcher._get = lambda _, path: json.loads((self.dir / path.lstrip("/")).read_text())
         self.assertEqual(fetcher.fetch(NETWORK)[2], StubRegistry().schema_packs())
-        # A bare list, without the schemaPacks wrapper, is not the agreed shape.
-        packs_file = self.dir / ".well-known" / "schema-packs.json"
-        packs_file.write_text(json.dumps(StubRegistry().schema_packs()))
-        with self.assertRaises(o.FederationError):
-            fetcher.fetch(NETWORK)
 
     def test_a_key_without_an_osid_is_refused(self):
         StubRegistry.entry["keys"][0].pop("osid")
@@ -325,13 +343,26 @@ class Verify(Base):
                              ("name", ""), ("operator", {}), ("revision", 0),
                              ("revision", True), ("status", "active"), ("issuedAt", future),
                              ("issuedAt", "2026-02-30T00:00:00Z"), ("operatingProfile", []),
-                             ("schemaPacks", ["https://x/y"]),
-                             ("schemaPacks", f"http://{NETWORK}/.well-known/schema-packs.json"),
-                             ("schemaPacks", "https://evil.example/.well-known/schema-packs.json"),
+                             ("schemas", None), ("schemas", "https://x/y"),
                              ("projectionTtl", -1)):
             with self.subTest(field=field, value=value):
                 with self.assertRaises(o.FederationError):
                     o.validate_descriptor({**self.descriptor, field: value})
+
+    def test_schemas_list(self):
+        good = {"itemType": "job_posting_1.0", "url": PEER_PACK, "sha256": "a" * 64}
+        self.assertEqual(o.validate_schemas([good], NETWORK), [PEER_PACK])
+        self.assertEqual(o.validate_schemas([], NETWORK), [])
+        for bad in ({**good, "itemType": ""}, {**good, "itemType": "profile_1.0"},
+                    {**good, "url": PEER_PACK.replace("https:", "http:")},
+                    {**good, "url": PEER_PACK.replace(NETWORK, "evil.example")},
+                    {**good, "url": f"https://{NETWORK}/schemas/job_posting_1.0/attributes.yaml"},
+                    {**good, "url": PEER_PACK.replace("attributes.yaml", "context.jsonld")},
+                    {**good, "sha256": "A" * 64}, {**good, "sha256": "a" * 63}, "x"):
+            with self.subTest(entry=bad), self.assertRaises(o.FederationError):
+                o.validate_schemas([bad], NETWORK)
+        with self.assertRaisesRegex(o.FederationError, "twice"):
+            o.validate_schemas([good, good], NETWORK)
 
     def test_schema_pack_list(self):
         self.assertEqual(o.validate_schema_packs(["https://a/b"]), ["https://a/b"])
@@ -345,8 +376,15 @@ class Verify(Base):
         self.refuses(keyset=renamed, match="no published")
 
 
-PEER_PACK = "https://openagrinet.github.io/network-specs/schema/MandiPrice/v0.1"
-OUR_PACK = "https://openagrinet.github.io/network-specs/schema/WeatherObservation/v0.1"
+OUR_PACK = "https://network-b.example.org/schemas/blue_dot/provider/job_posting_2.0/attributes.yaml"
+
+
+def write_own_descriptor(directory, own_id, packs):
+    """Our published descriptor in directory/.well-known, listing packs: what admit reads."""
+    (directory / ".well-known").mkdir(parents=True, exist_ok=True)
+    schemas = [{"itemType": p.rstrip("/").split("/")[-2], "url": p, "sha256": "0" * 64} for p in packs]
+    (directory / ".well-known" / pathlib.PurePosixPath(o.WELL_KNOWN_DESCRIPTOR).name).write_text(
+        json.dumps({"networkId": own_id, "schemas": schemas}))
 
 
 class OurRegistry:
@@ -433,9 +471,7 @@ class Admission(Base):
         # is what the stub fetcher serves as the PEER's. A requester agreement
         # covers what we publish, so admit reads this one.
         self.ours_dir = self.dir / "own"
-        (self.ours_dir / ".well-known").mkdir(parents=True, exist_ok=True)
-        (self.ours_dir / ".well-known" / "schema-packs.json").write_text(
-            json.dumps({"schemaPacks": [OUR_PACK]}))
+        write_own_descriptor(self.ours_dir, OurRegistry.own_id, [OUR_PACK])
 
     def tearDown(self):
         o.open_registry, o.fetcher_from = self._real_open, self._real_fetcher

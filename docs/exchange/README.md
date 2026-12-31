@@ -89,7 +89,7 @@ B run --rm exchange-handshake <command>      # B
 |---|---|
 | `init` | What `exchange-init` runs: `register`, then `publish` once. When a descriptor with the key store's key is already published it prints `<exchange id> is already published at revision <n>; nothing to do`, so a restart never raises the revision; documents with another key are published again. The projection TTL is `EXCHANGE_PROJECTION_TTL` (default 7200) |
 | `register` | Recovery; `exchange-init` does this at first start. Creates our own registry entry from the Vault keyset (signing key, and the X25519 encryption key when the keyset has one), and one schema pack per item schema signals serves. Create only; re-run after signals adds an item schema. |
-| `publish` | Recovery; use the console's **Publish**. Signs and writes our documents: `/.well-known/exchange`, `jwks.json` (signing key and the `use: enc` key), `schema-packs.json`, and each item schema under `/schemas/`. Re-run after any change to our entry or to signals' item schemas. |
+| `publish` | Recovery; use the console's **Publish**. Signs and writes our documents: `/.well-known/exchange`, `jwks.json` (signing key and the `use: enc` key), and each item schema under `/schemas/`, listed with its SHA-256 in the descriptor's `schemas`. Re-run after any change to our entry or to signals' item schemas. |
 | `verify --network-id <id>` | Fetches a peer's documents and checks their signature. Changes nothing. |
 | `purge --network-id <id>` | Deletes the records copied from a peer again, after a suspend or remove whose purge failed |
 | `admit`, `suspend`, `remove`, `list`, `refresh` | Release 1 commands, kept for recovery. Use the aggregator console instead; do not mix both on one peer. `suspend` here withdraws one direction and leaves the peer `inactive`, which the console cannot resume |
@@ -111,7 +111,7 @@ client-credentials token per exchange from a client the Adapter allows (see its 
 
 Each exchange serves its own item schemas, read from the signals API
 (`SIGNALS_API_URL`, `/api/v1/network/schemas`). `publish` writes a schema file
-for every item schema of the network, and advertises in `schema-packs.json` only
+for every item schema of the network, and lists in the descriptor's `schemas` only
 those the exchange serves (`served: true`), never copies or exchange-only domains
 (R1.9 R9-8): it adds a registry `SchemaRegistry` row for a newly served schema and
 sets the row of one no longer served `inactive`.

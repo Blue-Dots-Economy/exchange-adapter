@@ -28,7 +28,8 @@ import (
 const (
 	entitySchemaRegistry = "SchemaRegistry"
 	capabilityPrefix     = "bluedots:"
-	wellKnownPacks       = "/.well-known/schema-packs.json"
+	// Published before descriptors carried schemas[]; removed at the next Publish.
+	retiredPacksFile     = "schema-packs.json"
 	defaultProjectionTTL = 7200
 	defaultOperatingProf = "BlueDots/v0.1"
 )
@@ -109,8 +110,8 @@ func (s *Service) Self(ctx context.Context) (SelfView, error) {
 			}
 		}
 	}
-	if packs, err := readJSONFile(filepath.Join(s.Publisher.Dir, wellKnownPacks)); err == nil && packs != nil {
-		v.SchemaPacks = sorted(stringsOf(packs["schemaPacks"]))
+	if schemas, err := ValidateSchemas(d["schemas"], s.ExchangeID); err == nil {
+		v.SchemaPacks = sorted(schemaURLs(schemas))
 	}
 	return v, nil
 }
@@ -178,7 +179,8 @@ func (s *Service) publish(ctx context.Context, projectionTTL int64) error {
 	}
 	// Every item schema is written, so a mapping target that is not served
 	// here still resolves; only the served ones are advertised.
-	if err := p.writeSchemas(s.ExchangeID, schemas); err != nil {
+	hashes, err := p.writeSchemas(s.ExchangeID, schemas)
+	if err != nil {
 		return err
 	}
 	if err := s.syncSchemaRows(ctx, served); err != nil {
@@ -193,24 +195,13 @@ func (s *Service) publish(ctx context.Context, projectionTTL int64) error {
 	if held != nil {
 		revision = intOf(held["revision"]) + 1
 	}
-	rows, err := s.Registry.Search(ctx, entitySchemaRegistry, map[string]any{"status": eq(statusActive)})
-	if err != nil {
-		return err
-	}
-	seen := map[string]bool{}
-	packs := []any{}
-	var urls []string
-	for _, r := range rows {
-		if u, _ := r["schemaUrl"].(string); u != "" && !seen[u] {
-			seen[u] = true
-			urls = append(urls, u)
-		}
-	}
-	for _, u := range sorted(urls) {
-		packs = append(packs, u)
-	}
-	if _, err := ValidateSchemaPacks(packs); err != nil {
-		return err
+	// The served schemas, each with the SHA-256 of the bytes just written, so
+	// another exchange notices a change at the same URL (R2.7).
+	sort.Slice(served, func(i, j int) bool { return served[i].PackURL(s.ExchangeID) < served[j].PackURL(s.ExchangeID) })
+	listed := make([]any, 0, len(served))
+	for _, sc := range served {
+		u := sc.PackURL(s.ExchangeID)
+		listed = append(listed, map[string]any{"itemType": sc.ItemType, "url": u, "sha256": hashes[u]})
 	}
 
 	gated := map[string]bool{}
@@ -245,7 +236,7 @@ func (s *Service) publish(ctx context.Context, projectionTTL int64) error {
 		"status":           "Active",
 		"issuedAt":         formatUTC(s.now()),
 		"operatingProfile": anyList(profile),
-		"schemaPacks":      "https://" + s.ExchangeID + wellKnownPacks,
+		"schemas":          listed,
 		"services":         map[string]any{"discovery": strings.TrimRight(base, "/") + "/discover"},
 		"projectionTtl":    projectionTTL,
 		"ageGatedDomains":  anyList(sorted(gatedList)),
@@ -279,13 +270,16 @@ func (s *Service) publish(ctx context.Context, projectionTTL int64) error {
 	if err := os.MkdirAll(wk, 0o755); err != nil {
 		return fmt.Errorf("creating %s: %w", wk, err)
 	}
-	if err := writeAtomically(filepath.Join(wk, "schema-packs.json"), map[string]any{"schemaPacks": packs}); err != nil {
-		return err
-	}
 	if err := writeAtomically(filepath.Join(wk, "jwks.json"), jwks); err != nil {
 		return err
 	}
-	return writeAtomically(p.descriptorFile(), signed)
+	if err := writeAtomically(p.descriptorFile(), signed); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(wk, retiredPacksFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("removing %s: %w", retiredPacksFile, err)
+	}
+	return nil
 }
 
 // encryptionPublic is the keyset's X25519 public key, or nil when it holds none
@@ -401,33 +395,55 @@ func schemaRow(exchangeID string, sc ItemSchema) (Record, error) {
 	}, nil
 }
 
-// writeSchemas writes each item schema as attributes.yaml (JSON is YAML) beside its context.jsonld.
-func (p *Publisher) writeSchemas(exchangeID string, schemas []ItemSchema) error {
+// writeSchemas writes each item schema as attributes.yaml (JSON is YAML) beside
+// its context.jsonld, and returns the hex SHA-256 of each attributes.yaml by its
+// pack URL.
+func (p *Publisher) writeSchemas(exchangeID string, schemas []ItemSchema) (map[string]string, error) {
+	hashes := map[string]string{}
 	for _, sc := range schemas {
 		dir := filepath.Join(p.Dir, "schemas", sc.Network, sc.Domain, sc.ItemType)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("creating %s: %w", dir, err)
+			return nil, fmt.Errorf("creating %s: %w", dir, err)
 		}
-		if err := writeAtomically(filepath.Join(dir, "attributes.yaml"), sc.Schema); err != nil {
-			return err
+		raw, err := documentBytes(sc.Schema)
+		if err != nil {
+			return nil, err
 		}
+		if err := writeBytesAtomically(filepath.Join(dir, "attributes.yaml"), raw); err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(raw)
+		hashes[sc.PackURL(exchangeID)] = hex.EncodeToString(sum[:])
 		base := fmt.Sprintf("https://%s/schemas/%s/%s/%s/", exchangeID, sc.Network, sc.Domain, sc.ItemType)
 		ctx := map[string]any{"@context": map[string]any{"@version": 1.1, "@vocab": base}}
 		if err := writeAtomically(filepath.Join(dir, "context.jsonld"), ctx); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return hashes, nil
+}
+
+// documentBytes is a published document as written: indented JSON and a newline.
+func documentBytes(v any) ([]byte, error) {
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(raw, '\n'), nil
 }
 
 // writeAtomically replaces a published file in one step, so a reader never sees half of it.
 func writeAtomically(file string, v any) error {
-	raw, err := json.MarshalIndent(v, "", "  ")
+	raw, err := documentBytes(v)
 	if err != nil {
 		return err
 	}
+	return writeBytesAtomically(file, raw)
+}
+
+func writeBytesAtomically(file string, raw []byte) error {
 	tmp := filepath.Join(filepath.Dir(file), "."+filepath.Base(file)+".tmp")
-	if err := os.WriteFile(tmp, append(raw, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
 		return fmt.Errorf("writing %s: %w", file, err)
 	}
 	if err := os.Rename(tmp, file); err != nil {

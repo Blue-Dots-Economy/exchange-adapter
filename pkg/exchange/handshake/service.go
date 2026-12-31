@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -112,6 +113,10 @@ type Service struct {
 	// SyncNow starts a sync of one exchange now, due or not, in the
 	// background (the crawler's SyncNow). Nil means this Adapter does not sync.
 	SyncNow func(exchangeID string) error
+
+	// checksMu keeps one read and write of a peer's schema checks at a time:
+	// the sync's Gate and Report and the Operator's resume (R2.7).
+	checksMu sync.Mutex
 }
 
 // What SyncNow answers when it cannot start a sync.
@@ -139,6 +144,8 @@ type ExchangeView struct {
 	Mappings    []Mapping `json:"schemaMappings"`
 	Revision    int64     `json:"descriptorRevision,omitempty"`
 	Fingerprint string    `json:"keyFingerprint,omitempty"`
+	// SchemaChecks is each agreed pack's schema check (R2.7): ok or paused.
+	SchemaChecks []SchemaCheckView `json:"schemaChecks"`
 }
 
 // PreviewView is another exchange's verified documents, before connecting.
@@ -193,18 +200,21 @@ type EventView struct {
 	SchemaPacks  []string `json:"schemaPacks,omitempty"`
 	Result       string   `json:"result"`
 	Error        string   `json:"error,omitempty"`
-	Time         string   `json:"time"`
+	// Detail is JSON text: why a pack's sync paused or its schema changed.
+	Detail string `json:"detail,omitempty"`
+	Time   string `json:"time"`
 }
 
 func exchangeView(e Record) ExchangeView {
 	roles := asRecord(e["federationRole"])
 	src := asRecord(roles[directionSource])
 	v := ExchangeView{
-		Source:      sorted(stringsOf(src["schemaPacks"])),
-		Requester:   sorted(stringsOf(asRecord(roles[directionRequester])["schemaPacks"])),
-		Mappings:    sortedMappings(mappingsOf(src["schemaMappings"])),
-		Revision:    intOf(e["revision"]),
-		Fingerprint: keyFingerprint(e),
+		Source:       sorted(stringsOf(src["schemaPacks"])),
+		Requester:    sorted(stringsOf(asRecord(roles[directionRequester])["schemaPacks"])),
+		Mappings:     sortedMappings(mappingsOf(src["schemaMappings"])),
+		Revision:     intOf(e["revision"]),
+		Fingerprint:  keyFingerprint(e),
+		SchemaChecks: schemaCheckViews(e),
 	}
 	v.ID, _ = e["participantId"].(string)
 	v.Name, _ = e["name"].(string)
@@ -601,6 +611,11 @@ func (s *Service) SetMappings(ctx context.Context, actor, id string, mappings []
 	if err != nil {
 		return ExchangeView{}, err
 	}
+	saved := make([]string, 0, len(mappings))
+	for _, m := range mappings {
+		saved = append(saved, m.SchemaPack)
+	}
+	s.resumePaused(ctx, actor, id, saved)
 	return s.Exchange(ctx, id)
 }
 
@@ -642,7 +657,7 @@ func (s *Service) Events(ctx context.Context, exchangeID string) ([]EventView, e
 		for field, dst := range map[string]*string{
 			"exchangeId": &v.ExchangeID, "requestId": &v.RequestID, "action": &v.Action, "actor": &v.Actor,
 			"statusBefore": &v.StatusBefore, "statusAfter": &v.StatusAfter, "result": &v.Result,
-			"error": &v.Error, "time": &v.Time,
+			"error": &v.Error, "time": &v.Time, "detail": &v.Detail,
 		} {
 			*dst, _ = r[field].(string)
 		}
@@ -943,7 +958,11 @@ type event struct {
 	exchange, requestID, action, actor, before, after string
 	packs                                             []string
 	err                                               error
+	detail                                            string // JSON text
 }
+
+// The longest detail a HandshakeEvent keeps.
+const maxDetailLength = 4000
 
 // record writes one HandshakeEvent. A failed write is logged: the change it
 // describes is already made.
@@ -963,6 +982,9 @@ func (s *Service) record(ctx context.Context, e event) {
 	}
 	if len(e.packs) > 0 {
 		rec["schemaPacks"] = anyList(sorted(e.packs))
+	}
+	if e.detail != "" {
+		rec["detail"] = e.detail
 	}
 	if e.err != nil {
 		rec["result"], rec["error"] = "error", truncate(e.err.Error(), 1000)

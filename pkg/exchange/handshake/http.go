@@ -47,6 +47,11 @@ var NewSampler func(ctx context.Context, exchangeID string, keys Keys, timeout t
 // Adapter does not sync, and the Operator's sync is refused.
 var SyncNow func(exchangeID string) error
 
+// Guard is the Operator module's Service, once built: the sync checks the
+// schemas behind each agreed pack through it (R2.7). The Adapter's main hands
+// it to the crawler, for the same reason as NewSampler.
+var Guard *Service
+
 // NewOperatorHandler serves the Operator APIs under the module's path
 // (/exchange/v1/operator/), behind the Operator token check.
 func NewOperatorHandler(ctx context.Context, mgr handler.PluginManager, cfg *handler.Config, _ string) (http.Handler, error) {
@@ -60,6 +65,7 @@ func NewOperatorHandler(ctx context.Context, mgr handler.PluginManager, cfg *han
 	}
 	svc.Publisher = newPublisher(cfg.Settings)
 	svc.SyncNow = SyncNow
+	Guard = svc
 	if NewSampler != nil {
 		if svc.Sample, err = NewSampler(ctx, cfg.SubscriberID, svc.Keys, 15*time.Second); err != nil {
 			return nil, err
@@ -138,6 +144,15 @@ func OperatorRoutes(svc *Service, base string) http.Handler {
 	route("POST /exchanges/{id}/resume", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
 		err := svc.Resume(r.Context(), Actor(r.Context()), r.PathValue("id"))
 		return map[string]any{"status": statusActive}, http.StatusOK, err
+	})
+	route("POST /exchanges/{id}/packs/resume", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
+		var in struct {
+			SchemaPack string `json:"schemaPack"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			return nil, 0, err
+		}
+		return ok(svc.ResumePack(r.Context(), Actor(r.Context()), r.PathValue("id"), strings.TrimSpace(in.SchemaPack)))
 	})
 	route("PUT /exchanges/{id}/mappings", func(w http.ResponseWriter, r *http.Request) (any, int, error) {
 		var in struct {

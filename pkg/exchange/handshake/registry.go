@@ -84,6 +84,11 @@ func (r *Registry) Update(ctx context.Context, entity string, rec Record) error 
 			body[k] = v
 		}
 	}
+	// A peer's schema checks are read back decoded; written back as they
+	// were read, the registry would file them as nested records (R2.7).
+	if v, ok := body[fieldSchemaChecks]; ok && entity == entityParticipant {
+		body[fieldSchemaChecks] = checksText(v)
+	}
 	return r.write(ctx, http.MethodPut, entity+"/"+osid, body)
 }
 

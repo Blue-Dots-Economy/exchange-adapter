@@ -2,8 +2,8 @@
 """handshake -- publish and verify a network's federation documents.
 
 Served at https://{networkId}/.well-known/: the signed descriptor (path set by
-HANDSHAKE_DESCRIPTOR_PATH), jwks.json and schema-packs.json, all generated from
-our registry entry.
+HANDSHAKE_DESCRIPTOR_PATH) and jwks.json, generated from our registry entry. The
+descriptor lists each item schema with the SHA-256 of its attributes.yaml.
 
     handshake.py publish    generate and sign this network's documents
     handshake.py verify     fetch a network's documents and check them
@@ -27,7 +27,8 @@ PROGRAM = os.path.basename(sys.argv[0]) or "handshake.py"
 # Configurable; the default is OpenAgriNet's.
 WELL_KNOWN_DESCRIPTOR = os.environ.get("HANDSHAKE_DESCRIPTOR_PATH", "/.well-known/openagrinet")
 WELL_KNOWN_JWKS = "/.well-known/jwks.json"
-WELL_KNOWN_SCHEMA_PACKS = "/.well-known/schema-packs.json"
+# Published before descriptors carried schemas; removed at the next publish.
+RETIRED_SCHEMA_PACKS = "schema-packs.json"
 
 # A peer is not trusted yet when fetched; cap what it can make us read.
 MAX_DOCUMENT_BYTES = 1 << 20
@@ -186,6 +187,34 @@ def validate_schema_packs(packs):
     return packs
 
 
+def validate_schemas(schemas, network_id):
+    """The descriptor's schemas list: per item schema its itemType, the https URL
+    of its attributes.yaml on the network's own domain (whose item type segment is
+    itemType), and the lowercase hex SHA-256 of the bytes served there. URLs are
+    distinct. Returns the URLs."""
+    if not isinstance(schemas, list):
+        raise FederationError("schemas is not a list")
+    urls = []
+    for i, entry in enumerate(schemas):
+        if not isinstance(entry, dict):
+            raise FederationError(f"schemas[{i}] is not an object")
+        item_type, url, digest = entry.get("itemType"), entry.get("url"), entry.get("sha256")
+        if not _nonempty_str(item_type):
+            raise FederationError(f"schemas[{i}].itemType is missing")
+        if not (_is_https_url(url) and urllib.parse.urlsplit(url).hostname == str(network_id).lower()):
+            raise FederationError(f"schemas[{i}].url is not an https URL on the network's own domain")
+        segments = [p for p in urllib.parse.urlsplit(url).path.split("/schemas/", 1)[-1].split("/") if p]
+        if "/schemas/" not in urllib.parse.urlsplit(url).path or len(segments) != 4 \
+                or segments[2] != item_type or segments[3] != "attributes.yaml":
+            raise FederationError(f"schemas[{i}].url is not the attributes.yaml of item type {item_type!r}")
+        if not (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise FederationError(f"schemas[{i}].sha256 is not a lowercase hex SHA-256")
+        if url in urls:
+            raise FederationError(f"schemas lists {url} twice")
+        urls.append(url)
+    return urls
+
+
 def _parse_time(value):
     if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value):
         raise FederationError(f"issuedAt {value!r} is not a UTC timestamp like 2026-09-17T10:00:00Z")
@@ -259,11 +288,7 @@ def validate_descriptor(descriptor, now=None):
     profile = descriptor.get("operatingProfile")
     need(isinstance(profile, list) and profile and all(_nonempty_str(p) for p in profile),
          "operatingProfile is not a non-empty list of versions")
-    # Unsigned, so it must sit on the network's own domain.
-    packs = descriptor.get("schemaPacks")
-    need(_is_https_url(packs)
-         and urllib.parse.urlsplit(packs).hostname == str(network_id).lower(),
-         "schemaPacks is not an https URL on the network's own domain")
+    validate_schemas(descriptor.get("schemas"), network_id)
     services = descriptor.get("services")
     need(isinstance(services, dict) and _is_https_url(services.get("discovery")),
          "services.discovery is not an https URL")
@@ -337,7 +362,8 @@ class Fetcher:
         self.context = ssl.create_default_context(cafile=ca_file) if ca_file else None
 
     def fetch(self, network_id):
-        """Fetch a network's descriptor, JWKS and schema packs, verified against each other."""
+        """Fetch a network's descriptor and JWKS, verified against each other; the
+        schema packs are the URLs the signed descriptor lists."""
         if not network_id:
             raise FederationError("no networkId given")
 
@@ -348,12 +374,7 @@ class Fetcher:
             raise FederationError(
                 f"{network_id} publishes a descriptor for {descriptor.get('networkId')!r}")
         verify(descriptor, keyset)
-        where = urllib.parse.urlsplit(descriptor["schemaPacks"])
-        served = self._get(network_id, where.path + (f"?{where.query}" if where.query else ""))
-        if not isinstance(served, dict):
-            raise FederationError(f"{network_id} serves schema packs that are not a JSON object")
-        packs = validate_schema_packs(served.get("schemaPacks"))
-        return descriptor, keyset, packs
+        return descriptor, keyset, validate_schemas(descriptor["schemas"], network_id)
 
     def _get(self, network_id, path):
         where = f"{self.scheme}://{network_id}{path}"
@@ -501,7 +522,6 @@ def cmd_publish(args):
     """
     out = pathlib.Path(args.out) / ".well-known"
     descriptor_path, jwks_path = out / pathlib.PurePosixPath(WELL_KNOWN_DESCRIPTOR).name, out / "jwks.json"
-    packs_path = out / "schema-packs.json"
 
     held = last_published_revision(descriptor_path)
     if args.revision <= held:
@@ -544,7 +564,7 @@ def cmd_publish(args):
         "status": args.status,
         "issuedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "operatingProfile": [p.strip() for p in args.operating_profile.split(",") if p.strip()],
-        "schemaPacks": f"https://{entry['participantId']}{WELL_KNOWN_SCHEMA_PACKS}",
+        "schemas": published_schemas(args.out, validate_schema_packs(registry.schema_packs())),
         "services": {"discovery": f"{base_url}/discover"},
     }
     if args.projection_ttl is not None:
@@ -556,7 +576,6 @@ def cmd_publish(args):
     if gated is not None:
         descriptor["ageGatedDomains"] = sorted(gated)
 
-    packs = validate_schema_packs(registry.schema_packs())
     signed = sign(descriptor, network_key, key_id)
     keyset = {"keys": [network_jwk]}
     # The key other exchanges encrypt action messages to (C121), when the keys file holds one.
@@ -568,16 +587,30 @@ def cmd_publish(args):
 
     # Descriptor last, so it never names a key not yet published.
     out.mkdir(parents=True, exist_ok=True)
-    write_atomically(packs_path, {"schemaPacks": packs})
     write_atomically(jwks_path, keyset)
     write_atomically(descriptor_path, signed)
+    (out / RETIRED_SCHEMA_PACKS).unlink(missing_ok=True)
 
     print(f"{args.network_id}: descriptor written at revision {args.revision}")
     print(f"  descriptor  {descriptor_path}")
     print(f"  keys        {jwks_path}")
-    print(f"  packs       {packs_path} ({len(packs)})")
+    print(f"  schemas     {len(descriptor['schemas'])}")
     print(f"  key         {network_jwk['kid']}")
     return 0
+
+
+def published_schemas(out_dir, packs):
+    """The descriptor's schemas list for our packs: each attributes.yaml under
+    out_dir, hashed as the bytes it is served as."""
+    listed = []
+    for url in sorted(packs):
+        path = pathlib.Path(out_dir) / urllib.parse.urlsplit(url).path.lstrip("/")
+        if not path.is_file():
+            raise FederationError(f"{path} does not exist, so {url} cannot be listed; write the schemas first")
+        segments = urllib.parse.urlsplit(url).path.rstrip("/").split("/")
+        listed.append({"itemType": segments[-2], "url": url,
+                       "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+    return listed
 
 
 def cmd_verify(args):
@@ -587,7 +620,7 @@ def cmd_verify(args):
           f"status {descriptor.get('status')}")
     print(f"  discovery  {(descriptor.get('services') or {}).get('discovery')}")
     print(f"  keys       {len(keyset.get('keys', []))} published")
-    print(f"  packs      {len(packs)} at {descriptor['schemaPacks']}")
+    print(f"  packs      {len(packs)} in the descriptor")
     for pack in packs:
         print(f"    {pack}")
     print("  these are what you may name in PACKS when you admit them as a source.")
@@ -796,17 +829,17 @@ def stored_as_written(registry, participant_id, kid, key):
 def our_schema_packs(out_dir):
     """The packs WE publish, from the document another network reads -- not our
     registry, which holds a row before anyone has been told about it."""
-    path = pathlib.Path(out_dir) / ".well-known" / "schema-packs.json"
+    path = pathlib.Path(out_dir) / ".well-known" / pathlib.PurePosixPath(WELL_KNOWN_DESCRIPTOR).name
     if not path.is_file():
         raise FederationError(
             f"{path} does not exist, so this network publishes nothing to agree about.\n"
             f"  Run `make host-descriptor` first: a requester agreement covers the packs\n"
             f"  in the document the other network reads, not the rows in our registry.")
     try:
-        served = json.loads(path.read_text()).get("schemaPacks")
+        descriptor = json.loads(path.read_text())
     except json.JSONDecodeError as err:
         raise FederationError(f"parsing {path}: {err}") from err
-    return validate_schema_packs(served)
+    return validate_schemas(descriptor.get("schemas"), descriptor.get("networkId"))
 
 
 def cmd_admit(args):

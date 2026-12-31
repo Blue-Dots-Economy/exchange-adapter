@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -33,8 +34,10 @@ var (
 
 // Peer is another exchange's published documents, verified against each other.
 type Peer struct {
-	Descriptor  map[string]any
-	Keys        map[string]ed25519.PublicKey
+	Descriptor map[string]any
+	Keys       map[string]ed25519.PublicKey
+	// Schemas is the descriptor's signed schema list; SchemaPacks is its URLs.
+	Schemas     []SchemaEntry
 	SchemaPacks []string
 	// EncryptionKey is the X25519 public key the peer publishes for the
 	// messages sent to it (C121), nil when it publishes none.
@@ -74,8 +77,16 @@ type Fetcher struct {
 	Now            func() time.Time
 }
 
-// Fetch reads a network's descriptor, JWKS and schema packs and checks them
-// as handshake.py's Fetcher does.
+// SchemaEntry is one item schema the descriptor lists: its item type, the URL
+// of its attributes.yaml, and the SHA-256 of the exact bytes served there.
+type SchemaEntry struct {
+	ItemType string `json:"itemType"`
+	URL      string `json:"url"`
+	SHA256   string `json:"sha256"`
+}
+
+// Fetch reads a network's descriptor and JWKS and checks them as
+// handshake.py's Fetcher does. The schema list comes from the signed descriptor.
 func (f *Fetcher) Fetch(ctx context.Context, networkID string) (*Peer, error) {
 	if !networkIDPattern.MatchString(networkID) {
 		return nil, fmt.Errorf("%q is not a lowercase DNS domain", networkID)
@@ -109,12 +120,7 @@ func (f *Fetcher) Fetch(ctx context.Context, networkID string) (*Peer, error) {
 	if err := Verify(descriptor, keys); err != nil {
 		return nil, err
 	}
-	where, _ := url.Parse(descriptor["schemaPacks"].(string))
-	served, err := f.get(ctx, networkID, where.RequestURI())
-	if err != nil {
-		return nil, err
-	}
-	packs, err := ValidateSchemaPacks(served["schemaPacks"])
+	schemas, err := ValidateSchemas(descriptor["schemas"], networkID)
 	if err != nil {
 		return nil, err
 	}
@@ -122,10 +128,44 @@ func (f *Fetcher) Fetch(ctx context.Context, networkID string) (*Peer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Peer{Descriptor: descriptor, Keys: keys, SchemaPacks: packs, EncryptionKey: enc}, nil
+	return &Peer{Descriptor: descriptor, Keys: keys, Schemas: schemas, SchemaPacks: schemaURLs(schemas), EncryptionKey: enc}, nil
+}
+
+// FetchSchema reads a schema file a descriptor lists and checks it is the one
+// signed: its SHA-256 must be the entry's. It returns the bytes and the schema.
+func (f *Fetcher) FetchSchema(ctx context.Context, e SchemaEntry) ([]byte, map[string]any, error) {
+	u, err := url.Parse(e.URL)
+	if err != nil || u.Host == "" {
+		return nil, nil, fmt.Errorf("%q is not a schema URL", e.URL)
+	}
+	body, err := f.getBytes(ctx, u.Host, u.RequestURI())
+	if err != nil {
+		return nil, nil, err
+	}
+	sum := sha256.Sum256(body)
+	if hex.EncodeToString(sum[:]) != e.SHA256 {
+		return nil, nil, fmt.Errorf("%s does not match the SHA-256 its descriptor lists", e.URL)
+	}
+	doc, err := Decode(body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parsing %s: %w", e.URL, err)
+	}
+	return body, doc, nil
 }
 
 func (f *Fetcher) get(ctx context.Context, networkID, path string) (map[string]any, error) {
+	body, err := f.getBytes(ctx, networkID, path)
+	if err != nil {
+		return nil, err
+	}
+	doc, err := Decode(body)
+	if err != nil {
+		return nil, fmt.Errorf("parsing %s: %w", networkID+path, err)
+	}
+	return doc, nil
+}
+
+func (f *Fetcher) getBytes(ctx context.Context, networkID, path string) ([]byte, error) {
 	scheme := f.Scheme
 	if scheme == "" {
 		scheme = "https"
@@ -155,11 +195,7 @@ func (f *Fetcher) get(ctx context.Context, networkID, path string) (map[string]a
 	if len(body) > maxDocumentBytes {
 		return nil, fmt.Errorf("%s is larger than %d bytes", where, maxDocumentBytes)
 	}
-	doc, err := Decode(body)
-	if err != nil {
-		return nil, fmt.Errorf("parsing %s: %w", where, err)
-	}
-	return doc, nil
+	return body, nil
 }
 
 // ValidateKeyset checks a JWKS and returns its Ed25519 keys by kid. Duplicate kids are refused.
@@ -245,6 +281,53 @@ func ValidateSchemaPacks(v any) ([]string, error) {
 	return packs, nil
 }
 
+var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// ValidateSchemas checks the descriptor's schemas list: each entry names its
+// item type, an https attributes.yaml URL on the exchange's own domain whose
+// item type segment is that item type, and a lowercase hex SHA-256. URLs are
+// distinct.
+func ValidateSchemas(v any, networkID string) ([]SchemaEntry, error) {
+	list, ok := v.([]any)
+	if !ok {
+		return nil, errors.New("schemas is not a list")
+	}
+	seen := map[string]bool{}
+	out := make([]SchemaEntry, 0, len(list))
+	for i, x := range list {
+		e, _ := x.(map[string]any)
+		itemType, _ := e["itemType"].(string)
+		u, _ := e["url"].(string)
+		sum, _ := e["sha256"].(string)
+		scope, inScheme := packScope(u)
+		switch {
+		case e == nil:
+			return nil, fmt.Errorf("schemas[%d] is not an object", i)
+		case strings.TrimSpace(itemType) == "":
+			return nil, fmt.Errorf("schemas[%d].itemType is missing", i)
+		case !isHTTPSURL(u) || hostOf(u) != networkID:
+			return nil, fmt.Errorf("schemas[%d].url is not an https URL on the network's own domain", i)
+		case !inScheme || scope[2] != itemType || path.Base(u) != "attributes.yaml":
+			return nil, fmt.Errorf("schemas[%d].url is not the attributes.yaml of item type %q", i, itemType)
+		case !sha256Hex.MatchString(sum):
+			return nil, fmt.Errorf("schemas[%d].sha256 is not a lowercase hex SHA-256", i)
+		case seen[u]:
+			return nil, fmt.Errorf("schemas lists %s twice", u)
+		}
+		seen[u] = true
+		out = append(out, SchemaEntry{ItemType: itemType, URL: u, SHA256: sum})
+	}
+	return out, nil
+}
+
+func schemaURLs(schemas []SchemaEntry) []string {
+	out := make([]string, len(schemas))
+	for i, e := range schemas {
+		out[i] = e.URL
+	}
+	return out
+}
+
 // ValidateDescriptor checks the descriptor contract, as handshake.py's validate_descriptor does.
 func ValidateDescriptor(d map[string]any, now time.Time) error {
 	need := func(ok bool, format string, args ...any) error {
@@ -258,7 +341,7 @@ func ValidateDescriptor(d map[string]any, now time.Time) error {
 	opName, _ := operator["name"].(string)
 	services, _ := d["services"].(map[string]any)
 	discovery, _ := services["discovery"].(string)
-	packs, _ := d["schemaPacks"].(string)
+	_, schemasErr := ValidateSchemas(d["schemas"], id)
 	issued, issuedErr := parseUTC(d["issuedAt"])
 	checks := []error{
 		need(d["version"] == descriptorVersion, "descriptor version %v is not %q", d["version"], descriptorVersion),
@@ -271,7 +354,7 @@ func ValidateDescriptor(d map[string]any, now time.Time) error {
 		issuedErr,
 		need(issuedErr != nil || issued.Sub(now) <= maxClockSkew, "issuedAt %v is in the future", d["issuedAt"]),
 		need(isProfile(d["operatingProfile"]), "operatingProfile is not a non-empty list of versions"),
-		need(isHTTPSURL(packs) && hostOf(packs) == id, "schemaPacks is not an https URL on the network's own domain"),
+		schemasErr,
 		need(isHTTPSURL(discovery), "services.discovery is not an https URL"),
 	}
 	if ttl, ok := d["projectionTtl"]; ok {

@@ -3,7 +3,9 @@ package handshake
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -85,6 +87,46 @@ func TestPublishRegistersAndSigns(t *testing.T) {
 	}
 	if n := len(w.a.registry.all(entityParticipant)); n != 1 {
 		t.Fatalf("%d own entries, want 1", n)
+	}
+}
+
+// The descriptor lists each served schema with the SHA-256 of the exact bytes
+// written, and a schema-packs.json left by an earlier publish is removed.
+func TestPublishListsSchemasWithTheirHashes(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	dir := publisherOf(t, w.a)
+	w.a.registry.entries = map[string][]Record{}
+	stale := filepath.Join(dir, ".well-known", "schema-packs.json")
+	if err := os.MkdirAll(filepath.Dir(stale), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stale, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.a.svc.Publish(ctx, "admin", 0); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := readJSONFile(filepath.Join(dir, ".well-known", "exchange"))
+	if _, ok := d["schemaPacks"]; ok {
+		t.Fatal("descriptor still carries schemaPacks")
+	}
+	listed, err := ValidateSchemas(d["schemas"], "a.test")
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("schemas: %+v %v", listed, err)
+	}
+	for _, e := range listed {
+		raw, err := os.ReadFile(filepath.Join(dir, strings.TrimPrefix(e.URL, "https://a.test/")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(raw)
+		if e.SHA256 != hex.EncodeToString(sum[:]) || !strings.Contains(e.URL, "/"+e.ItemType+"/") {
+			t.Fatalf("%s listed as %+v, file hash %x", e.URL, e, sum)
+		}
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("schema-packs.json not removed: %v", err)
 	}
 }
 

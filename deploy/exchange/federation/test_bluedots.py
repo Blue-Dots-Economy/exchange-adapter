@@ -60,9 +60,7 @@ class Maps(th.Base):
         o.fetcher_from = lambda _args: fetcher
         self.publish(revision=1)
         self.ours_dir = self.dir / "own"
-        (self.ours_dir / ".well-known").mkdir(parents=True)
-        (self.ours_dir / ".well-known" / "schema-packs.json").write_text(
-            o.json.dumps({"schemaPacks": [OUR_JOB]}))
+        th.write_own_descriptor(self.ours_dir, OWN, [OUR_JOB])
 
     def admit(self, *maps, direction="source", packs="all"):
         return bluedots.cmd_admit(SimpleNamespace(
@@ -265,7 +263,7 @@ class SchemaRows(unittest.TestCase):
 
     def test_pack_scope(self):
         self.assertEqual(bluedots.pack_scope(OUR_JOB), ("blue_dot", "provider", "job_posting_1.0"))
-        self.assertIsNone(bluedots.pack_scope(th.PEER_PACK))
+        self.assertIsNone(bluedots.pack_scope("https://openagrinet.github.io/network-specs/schema/MandiPrice/v0.1"))
 
 
 class Purge(unittest.TestCase):

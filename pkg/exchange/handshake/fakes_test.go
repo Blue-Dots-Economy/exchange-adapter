@@ -3,7 +3,9 @@ package handshake
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -211,6 +213,20 @@ type exchange struct {
 	packs    []string
 	status   string
 	encr     string // base64 X25519 public key it publishes (C121), "" for none
+	// files are the schema files it serves, by pack URL; default {"title": <type>}.
+	files map[string][]byte
+	// served replaces a file's bytes after its hash is listed: a file that is
+	// not the one signed.
+	served map[string][]byte
+}
+
+// schemaFile is the bytes of a pack's schema file.
+func (x *exchange) schemaFile(p string) []byte {
+	if b, ok := x.files[p]; ok {
+		return b
+	}
+	scope, _ := packScope(p)
+	return []byte(`{"title":"` + scope[2] + `"}` + "\n")
 }
 
 func (x *exchange) descriptor(t *testing.T) []byte {
@@ -218,7 +234,7 @@ func (x *exchange) descriptor(t *testing.T) []byte {
 		"version": "1.0", "networkId": x.id, "name": "Exchange " + x.id, "operator": map[string]any{"name": "Operator"},
 		"revision": json.Number("1"), "status": x.status, "issuedAt": "2026-12-01T00:00:00Z",
 		"operatingProfile": []any{"BlueDots/v0.1"},
-		"schemaPacks":      "https://" + x.id + "/.well-known/schema-packs.json",
+		"schemas":          x.schemaList(),
 		"services":         map[string]any{"discovery": "https://" + x.id + "/discover"},
 	}
 	if x.gated != nil {
@@ -244,11 +260,27 @@ func (x *exchange) handler(t *testing.T) http.Handler {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
 	})
-	mux.HandleFunc("GET /.well-known/schema-packs.json", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"schemaPacks": x.packs})
+	mux.HandleFunc("GET /schemas/", func(w http.ResponseWriter, r *http.Request) {
+		u := "https://" + x.id + r.URL.Path
+		if b, ok := x.served[u]; ok {
+			_, _ = w.Write(b)
+			return
+		}
+		_, _ = w.Write(x.schemaFile(u))
 	})
 	mux.Handle("/exchange/v1/handshake/", HandshakeRoutes(x.svc, "/exchange/v1/handshake/"))
 	return mux
+}
+
+// schemaList is the descriptor's schemas[] for x.packs, each with its file's hash.
+func (x *exchange) schemaList() []any {
+	out := []any{}
+	for _, p := range x.packs {
+		scope, _ := packScope(p)
+		sum := sha256.Sum256(x.schemaFile(p))
+		out = append(out, map[string]any{"itemType": scope[2], "url": p, "sha256": hex.EncodeToString(sum[:])})
+	}
+	return out
 }
 
 func pack(id, itemType string) string {

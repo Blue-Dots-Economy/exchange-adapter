@@ -117,3 +117,43 @@ func TestValidateKeysetRefusesDuplicateKid(t *testing.T) {
 		t.Fatal("duplicate kid accepted")
 	}
 }
+
+func TestValidateSchemas(t *testing.T) {
+	const id = "peer.example"
+	good := map[string]any{"itemType": "job_posting_1.0",
+		"url":    "https://peer.example/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml",
+		"sha256": strings.Repeat("a", 64)}
+	with := func(k string, v any) map[string]any {
+		e := map[string]any{}
+		for kk, vv := range good {
+			e[kk] = vv
+		}
+		e[k] = v
+		return e
+	}
+	got, err := ValidateSchemas([]any{good}, id)
+	if err != nil || len(got) != 1 || got[0].ItemType != "job_posting_1.0" || got[0].SHA256 != strings.Repeat("a", 64) {
+		t.Fatalf("good list refused: %+v %v", got, err)
+	}
+	if got, err := ValidateSchemas([]any{}, id); err != nil || len(got) != 0 {
+		t.Fatalf("empty list: %+v %v", got, err)
+	}
+	for name, v := range map[string]any{
+		"not a list":      "https://peer.example/.well-known/schema-packs.json",
+		"missing":         nil,
+		"not an object":   []any{"x"},
+		"no item type":    []any{with("itemType", "")},
+		"other item type": []any{with("itemType", "profile_1.0")},
+		"http":            []any{with("url", "http://peer.example/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml")},
+		"other host":      []any{with("url", "https://evil.example/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml")},
+		"not a pack url":  []any{with("url", "https://peer.example/job_posting_1.0/attributes.yaml")},
+		"not attributes":  []any{with("url", "https://peer.example/schemas/blue_dot/provider/job_posting_1.0/context.jsonld")},
+		"upper-case hash": []any{with("sha256", strings.Repeat("A", 64))},
+		"short hash":      []any{with("sha256", strings.Repeat("a", 63))},
+		"listed twice":    []any{good, good},
+	} {
+		if _, err := ValidateSchemas(v, id); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

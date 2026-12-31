@@ -329,8 +329,8 @@ def cmd_register(args):
 
 
 def sync_schema_rows(registry, network_id, served):
-    """Make the registry's SchemaRegistry rows -- what publish advertises in
-    schema-packs.json -- the served item schemas: add the missing ones, set
+    """Make the registry's SchemaRegistry rows -- what publish lists in the
+    descriptor's schemas -- the served item schemas: add the missing ones, set
     served ones active again, set the others inactive (R1.9 R9-2). Only rows of
     Blue Dots item schemas (capabilityCode bluedots:...) are touched."""
     wanted = {row["capabilityCode"]: row for row in (schema_row(network_id, s) for s in served)}

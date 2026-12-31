@@ -27,13 +27,19 @@ Changes, and only these:
       record written without its osid beside the old one, and reads return
       either (R1.9 G13). admit reads the agreement back and fails when the
       registry does not return it as written.
+    - The descriptor lists schemas (itemType, url, sha256 of the
+      attributes.yaml served) in place of the schemaPacks pointer;
+      schema-packs.json is no longer written, and publish removes an old one.
+      fetch, verify, admit and refresh read the packs from schemas (R2.7 D1).
   test_handshake.py
+    - Packs are Blue Dots attributes.yaml URLs on the exchange's own host,
+      with schema files written under the publish directory (R2.7 D1).
     - Imports handshake instead of oanfed.
     - A descriptor that drops projectionTtl is still admitted (R1.9 W2).
     - OurRegistry models Sunbird adding a nested record written without its
       osid; suspend and admit tests check no copy is written (R1.9 G13).
   server.conf.template
-    - Only the descriptor, jwks.json, schema-packs.json and /discover are
+    - Only the descriptor, jwks.json and /discover are
       served; /discover goes to the adapter's receiver. OAN's /network,
       /provider and action routes are removed: an exchange has neither module.
     - The descriptor location comes from ${DESCRIPTOR_PATH}.
