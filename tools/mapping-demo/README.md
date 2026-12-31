@@ -10,8 +10,8 @@ cd <parent>/exchange-adapter
 python3 tools/mapping-demo/serve.py            # http://localhost:8765
 ```
 
-Needs the two local stacks running (signals-dpg
-`local-setup/exchange-demo/EXCHANGE_DEMO_RUNBOOK.md`, steps 1–8). Sync works for
+Needs the two local stacks running (aggregator-dpg
+`local-setup/exchange-demo/README.md`, steps 1–7). Sync works for
 a source the target already admits.
 
 | Step | What you do |

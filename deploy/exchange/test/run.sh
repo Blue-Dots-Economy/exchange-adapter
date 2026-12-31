@@ -296,7 +296,7 @@ fi
 # Masked records (R1.6): A's seeker profiles copied to B carry no phone or email,
 # a name or location only as its mask (e.g. R***, K***), and no location label, and no profile of an owner aged 18 or under,
 # or of unknown age, is copied. Only when A holds a live seeker profile (test
-# data: aggregator-dpg/local-setup/exchange-demo/EXCHANGE_VERIFY.md step 22) and both
+# data: aggregator-dpg/local-setup/exchange-demo/dev/VERIFY.md step 22) and both
 # signals-searches run with their Adapter keys. B asks A for its seeker profiles
 # through the APIs first.
 seekers_on_a=$(sql signals-postgres "SELECT count(*) FROM items WHERE item_network = 'blue_dot'
