@@ -114,9 +114,13 @@ func (s *Service) TestMapping(ctx context.Context, in TestInput) (TestView, erro
 	return view, nil
 }
 
-// sampleRecord is the record to try on: one the peer shares when this exchange
-// copies the pack from it, else the sample given.
+// sampleRecord is the record to try on: the sample given, else one the peer
+// shares when this exchange copies the pack from it.
 func (s *Service) sampleRecord(ctx context.Context, in TestInput) (map[string]any, string, error) {
+	// A record the Operator pasted is what they want to see converted.
+	if in.Sample != nil {
+		return in.Sample, sourceSample, nil
+	}
 	var liveErr error
 	if net, ok := s.liveSource(ctx, in.ExchangeID, in.SchemaPack); ok && s.Sample != nil {
 		raw, err := s.Sample(ctx, net, in.SchemaPack)
@@ -133,9 +137,6 @@ func (s *Service) sampleRecord(ctx context.Context, in TestInput) (map[string]an
 		if liveErr == nil {
 			liveErr = errors.New("it shares no record of that pack")
 		}
-	}
-	if in.Sample != nil {
-		return in.Sample, sourceSample, nil
 	}
 	if liveErr != nil {
 		return nil, "", fail(http.StatusConflict, "NO_SAMPLE", "no record of %s could be taken from %s (%s); paste a sample record",

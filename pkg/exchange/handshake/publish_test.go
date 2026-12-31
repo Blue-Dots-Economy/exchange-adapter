@@ -130,6 +130,47 @@ func TestPublishListsSchemasWithTheirHashes(t *testing.T) {
 	}
 }
 
+// Self says what Publish would change: a schema signals now serves that is
+// not listed, one listed it no longer serves, one whose content changed.
+func TestSelfListsWhatPublishWouldChange(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	publisherOf(t, w.a)
+	w.a.registry.entries = map[string][]Record{}
+	if v, err := w.a.svc.Self(ctx); err != nil || v.Published || v.ChangesKnown {
+		t.Fatalf("before publish: %+v %v", v, err)
+	}
+	if _, err := w.a.svc.Publish(ctx, "admin", 0); err != nil {
+		t.Fatal(err)
+	}
+	v, err := w.a.svc.Self(ctx)
+	if err != nil || !v.ChangesKnown || len(v.Unpublished) != 0 {
+		t.Fatalf("just published: %+v %v", v, err)
+	}
+	w.a.signals.body = map[string]map[string]any{"job_posting_2.0": {"title": "job_posting_2.0", "x": true}}
+	w.a.signals.unserved = map[string]bool{"profile_1.0": true}
+	w.a.signals.schemas = append(w.a.signals.schemas, "skill_1.0")
+	v, err = w.a.svc.Self(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, c := range v.Unpublished {
+		got[c.ItemType] = c.Change
+	}
+	want := map[string]string{"job_posting_2.0": "changed", "profile_1.0": "removed", "skill_1.0": "added"}
+	if !v.ChangesKnown || len(got) != 3 || got["job_posting_2.0"] != want["job_posting_2.0"] ||
+		got["profile_1.0"] != want["profile_1.0"] || got["skill_1.0"] != want["skill_1.0"] {
+		t.Fatalf("unpublished: %+v", v.Unpublished)
+	}
+	if _, err := w.a.svc.Publish(ctx, "admin", 0); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ = w.a.svc.Self(ctx); len(v.Unpublished) != 0 {
+		t.Fatalf("after publishing them: %+v", v.Unpublished)
+	}
+}
+
 func TestPublishFollowsServedSchemas(t *testing.T) {
 	w := newWorld(t)
 	ctx := context.Background()

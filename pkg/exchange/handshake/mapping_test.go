@@ -160,7 +160,9 @@ func TestMappingTest(t *testing.T) {
 		t.Fatalf("input changed: %v", got.Input)
 	}
 
-	// Live wins: this exchange copies the pack from b.test.
+	// No record pasted: a live one, as this exchange copies the pack from b.test.
+	pasted := in.Sample
+	in.Sample = nil
 	var asked model.AdmittedNetwork
 	w.a.svc.Sample = func(_ context.Context, n model.AdmittedNetwork, p string) (json.RawMessage, error) {
 		asked = n
@@ -174,7 +176,14 @@ func TestMappingTest(t *testing.T) {
 		t.Fatalf("asked %+v", asked)
 	}
 
-	// Live is down: the sample is used; without one, NO_SAMPLE.
+	// A pasted record wins over a live one.
+	in.Sample = pasted
+	got, err = w.a.svc.TestMapping(ctx, in)
+	if err != nil || got.Source != sourceSample || got.Output["item_state"].(map[string]any)["title"] == "Fitter" {
+		t.Fatalf("pasted with live available: %+v %v", got, err)
+	}
+
+	// Live is down: the pasted record is used; without one, NO_SAMPLE.
 	w.a.svc.Sample = func(context.Context, model.AdmittedNetwork, string) (json.RawMessage, error) {
 		return nil, errors.New("connection refused")
 	}

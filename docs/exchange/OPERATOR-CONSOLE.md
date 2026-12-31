@@ -65,18 +65,26 @@ revision <n>; nothing to do`.
 |---|---|
 | **State** | Not registered, Registered, not published, or Published, revision n |
 | Name, id, **Issued** | This exchange's name and id; when the current revision was issued |
-| **Key fingerprint (SHA-256)** | The fingerprint another network admin compares when connecting |
-| **Projection TTL** | How long another exchange keeps a copy |
-| **Packs offered** | One pill per pack. Select one to open a table of its fields: **Field**, **Type**, **Required**, **Private**, **Allowed values**, **Format or pattern**; a private field shows **Held back**. Fields are grouped by the schema's sections, then **Other fields** |
+| **Key fingerprint** | A short code for this exchange's signing key. Another network admin compares it with the code you give them before connecting. It changes only when the key is replaced |
+| **Copies kept for** (projection TTL) | How long another exchange may keep its copies of your records. It syncs at least twice in that time, so changes and removals reach it; copies it stops refreshing are deleted when the time runs out |
+| **Record types offered** | One pill per pack. Select one to open a table of its fields: **Field**, **Type**, **Required**, **Private**, **Allowed values**, **Format or pattern**; a private field shows **Held back**. Fields are grouped by the schema's sections, then **Other fields** |
 
-To publish again, after signals' item schemas change (a schema added, or no
-longer served), or to change the projection TTL:
+Publishing puts this exchange's details (name, signing key, record types
+offered and keep time) where other exchanges read them. The **Publish** box says
+whether anything is waiting, and **Publish** is enabled only then:
+
+| Waiting | When |
+|---|---|
+| The first publish | This exchange is not published yet |
+| A record type: new, fields changed, or no longer offered | signals serves an item schema the published documents do not list, no longer serves one they list, or serves one whose content changed (compared by SHA-256) |
+| A new keep time | **Keep copies for** differs from the published value |
+| Changes could not be checked | The Adapter could not read signals; publishing is safe |
 
 | Step | Console (**This exchange** → **Publish**) | aggregator API |
 |---|---|---|
-| 1 | Set **Projection TTL (seconds)** (a whole number above zero) | - |
-| 2 | **Publish**, confirm | `POST /v1/exchange/self/publish` `{"projectionTtl"}` |
-| 3 | **State** shows the next revision | `GET /v1/exchange/self` |
+| 1 | Optionally change **Keep copies for** (a whole number, in minutes, hours or days) | - |
+| 2 | **Publish**, confirm | `POST /v1/exchange/self/publish` `{"projectionTtl"}` (seconds) |
+| 3 | **State** shows the next revision and **Everything is published** | `GET /v1/exchange/self` |
 
 If the exchange was never registered (for example `exchange-init` did not
 finish), the same **Publish** registers it first. Each publish is recorded with
@@ -89,7 +97,7 @@ You ask; the other exchange's network admin approves.
 | Step | Console (**Exchange** → **Connect**) | aggregator API |
 |---|---|---|
 | 1 | Enter the **Exchange id** → **Check** | `POST /v1/exchange/exchanges/preview` `{"domain"}` |
-| 2 | Compare **Key fingerprint (SHA-256)** with the one the other network admin gives you | - |
+| 2 | Compare **Key fingerprint** with the one the other network admin gives you | - |
 | 3 | Read **Current relationship**, when there is one: **Already connected** with its packs, and **Request pending** with a link to **Requests** | - |
 | 4 | Tick the **Packs to copy**. A pack already granted (**Already granted**) or in a pending request (**Request pending**) is ticked and disabled. When none is left, the page says there is nothing new to ask for | - |
 | 5 | Under **Where each pack goes**, set **Our schema** per ticked pack (below) | - |
@@ -115,13 +123,13 @@ detected and shown). The mapping is not a URL and no file is placed by hand.
 |---|---|---|
 | **Format** | Re-indents JSON (JSON only) | - |
 | **Check** | Compiles the mapping as a sync would. **The mapping checks (YAML).** or the errors, each as **Line n: message** | `POST /v1/exchange/mappings/check` |
-| **Test on a sample record** | Runs the mapping on one record and shows **Input (other exchange)**, **Output (our schema)**, and the errors our schema finds in the output. Needs our schema chosen | `POST /v1/exchange/mappings/test` |
+| **Test on a live record** | Runs the mapping on one live record of the other exchange and shows **Input (other exchange)**, **Output (our schema)**, and the errors our schema finds in the output. Needs our schema chosen | `POST /v1/exchange/mappings/test` |
+| **Test with your own record** | Paste one record of the other exchange as a JSON object, then **Test with this record**: the same result, for the record you pasted | `POST /v1/exchange/mappings/test` with `sample` |
 
-**Test on a sample record** uses a live record of the other exchange when this
-exchange already copies the pack from it. Before the first approval it cannot
-(409 `EXCHANGE_NO_SAMPLE`); a box then opens: paste one record of the other
-exchange as a JSON object and **Test with this sample**. The repository has one
-for the demo mapping:
+A pasted record is always used when one is sent. **Test on a live record** needs
+this exchange to copy the pack from the other one already; before the first
+approval it cannot (409 `EXCHANGE_NO_SAMPLE`), and **Test with your own record**
+opens and says so. The repository has a record for the demo mapping:
 `deploy/exchange/mappings/exchange-a.local/exchange-b.local/job_posting_2.0_v2.sample.json`.
 
 **Send request** checks the mappings again and refuses a mapping that does not
@@ -221,7 +229,7 @@ fail.
 | **History** | A timeline, below |
 
 **View** opens the saved mapping text read-only. **Edit** (or **Change mappings**)
-opens the mapping editor for every pack, with Check and Test on a sample record
+opens the mapping editor for every pack, with Check and the two tests
 as in Connect. **Save mappings** applies them
 (`PUT /v1/exchange/exchanges/{id}/mappings`) and shows "Mappings saved."; the next
 sync converts with them.
@@ -266,7 +274,7 @@ short message with the error under **Details**. API:
 | `POST /v1/exchange/mappings/test` | A mapping run on one record: `source` (`live` or `sample`), `input`, `output`, `errors` |
 | `GET /v1/exchange/schemas?pack=<pack URL>` | One of this exchange's packs as fields |
 | `GET /v1/exchange/events` | History; `exchangeId` to filter |
-| `GET /v1/exchange/self` | This exchange: `registered`, `published`, `revision`, `issuedAt`, `projectionTtl`, `keyFingerprint`, `schemaPacks` |
+| `GET /v1/exchange/self` | This exchange: `registered`, `published`, `revision`, `issuedAt`, `projectionTtl`, `keyFingerprint`, `schemaPacks`, `unpublished` (`itemType`, `pack`, `change`: `added`, `removed` or `changed`), `changesKnown` |
 | `POST /v1/exchange/self/publish` | Signs and publishes at the next revision (registers first when the exchange is not registered); returns the same view |
 
 The Adapter's Operator APIs are the same paths under `/exchange/v1/operator`,
@@ -296,7 +304,7 @@ page to see the result.
 | A request shows a delivery error | The other exchange was unreachable | **Resend** in **Requests** once it is up |
 | A request is Expired | Not answered within 7 days | Send a new request |
 | **Send request** or **Save mappings** shows `The mapping does not check` | A mapping has errors | Fix the lines listed, **Check** again |
-| **Test on a sample record** asks for a sample | No live record: this exchange does not copy that pack from the other one yet | Paste one record of the other exchange as JSON and **Test with this sample** |
+| **Test on a live record** says no live record is available | This exchange does not copy that pack from the other one yet | Paste one record of the other exchange as JSON under **Test with your own record** and **Test with this record** |
 | A pack shows **Sync of … is paused** | Its schema changed in a way that breaks the mapping, or too many records failed | Read the fields listed; fix the mapping (**Fix mapping**), or **Resume sync** to accept the change |
 | Nothing is copied and the log says `the schema check failed` | The other exchange's descriptor, or our registry, could not be read before the sync | Fix the cause; the next sync checks again. Nothing was deleted |
 | Suspend or remove shows `run the purge again` | signals-search did not delete the copies | Fix the search service, then `exchange-handshake purge --network-id <id>` |

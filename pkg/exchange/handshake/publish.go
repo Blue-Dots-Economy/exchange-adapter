@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/beckn-one/beckn-onix/pkg/log"
 	"github.com/beckn-one/beckn-onix/pkg/model"
 	"github.com/beckn-one/beckn-onix/pkg/plugin/implementation/exchangeenvelope"
 )
@@ -60,6 +61,19 @@ type SelfView struct {
 	ProjectionTTL int64    `json:"projectionTtl,omitempty"`
 	Fingerprint   string   `json:"keyFingerprint,omitempty"`
 	SchemaPacks   []string `json:"schemaPacks"`
+	// Unpublished is what Publish would change in the published documents: an
+	// item schema signals now serves that is not listed (added), one listed
+	// that it no longer serves (removed), or one whose content changed
+	// (changed). Nil when it could not be worked out (ChangesKnown false).
+	Unpublished  []SchemaChange `json:"unpublished"`
+	ChangesKnown bool           `json:"changesKnown"`
+}
+
+// SchemaChange is one item schema that differs from what is published.
+type SchemaChange struct {
+	ItemType string `json:"itemType"`
+	Pack     string `json:"pack"`
+	Change   string `json:"change"` // added, removed or changed
 }
 
 func (p *Publisher) name(id string) string {
@@ -110,10 +124,57 @@ func (s *Service) Self(ctx context.Context) (SelfView, error) {
 			}
 		}
 	}
-	if schemas, err := ValidateSchemas(d["schemas"], s.ExchangeID); err == nil {
-		v.SchemaPacks = sorted(schemaURLs(schemas))
+	listed, err := ValidateSchemas(d["schemas"], s.ExchangeID)
+	if err == nil {
+		v.SchemaPacks = sorted(schemaURLs(listed))
+	}
+	if changes, err := s.unpublished(ctx, listed); err == nil {
+		v.Unpublished, v.ChangesKnown = changes, true
+	} else {
+		log.Warnf(ctx, "handshake: what Publish would change is unknown: %v", err)
 	}
 	return v, nil
+}
+
+// unpublished compares the item schemas signals serves now with the ones the
+// published descriptor lists, by URL and by the hash Publish would write.
+func (s *Service) unpublished(ctx context.Context, listed []SchemaEntry) ([]SchemaChange, error) {
+	schemas, err := s.Signals.ItemSchemas(ctx)
+	if err != nil {
+		return nil, err
+	}
+	held := map[string]SchemaEntry{}
+	for _, e := range listed {
+		held[e.URL] = e
+	}
+	out := []SchemaChange{}
+	served := map[string]bool{}
+	for _, sc := range schemas {
+		if !sc.Served {
+			continue
+		}
+		u := sc.PackURL(s.ExchangeID)
+		served[u] = true
+		raw, err := documentBytes(sc.Schema)
+		if err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(raw)
+		e, ok := held[u]
+		switch {
+		case !ok:
+			out = append(out, SchemaChange{ItemType: sc.ItemType, Pack: u, Change: "added"})
+		case e.SHA256 != hex.EncodeToString(sum[:]):
+			out = append(out, SchemaChange{ItemType: sc.ItemType, Pack: u, Change: "changed"})
+		}
+	}
+	for _, e := range listed {
+		if !served[e.URL] {
+			out = append(out, SchemaChange{ItemType: e.ItemType, Pack: e.URL, Change: "removed"})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Pack < out[j].Pack })
+	return out, nil
 }
 
 // Publish registers this exchange the first time, then signs and writes its
