@@ -119,7 +119,7 @@ func (r Request) withItem(name string, set map[string]string) (Request, error) {
 
 // with is r with one member replaced; r itself is not changed.
 func (r Request) with(name string, value json.RawMessage) Request {
-	fields := make(map[string]json.RawMessage, len(r.fields)+1)
+	fields := make(map[string]json.RawMessage, len(r.fields))
 	for k, v := range r.fields {
 		fields[k] = v
 	}

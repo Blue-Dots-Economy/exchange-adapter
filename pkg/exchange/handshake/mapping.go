@@ -145,7 +145,11 @@ func (s *Service) writeMappingFile(peerID string, m Mapping) (string, error) {
 		kind = scope[2]
 	}
 	ext := jsonmapper.FormatOf([]byte(m.Content))
-	dir := filepath.Join(s.Publisher.Dir, mappingsDir, peerID)
+	root := filepath.Clean(filepath.Join(s.Publisher.Dir, mappingsDir))
+	dir := filepath.Clean(filepath.Join(root, peerID))
+	if !insideDir(root, dir) {
+		return "", badRequest(fmt.Errorf("%q is not a lowercase DNS domain", peerID))
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("creating %s: %w", dir, err)
 	}
@@ -153,7 +157,11 @@ func (s *Service) writeMappingFile(peerID string, m Mapping) (string, error) {
 	at := s.now()
 	for try := 0; try < 60; try++ {
 		name := fmt.Sprintf("%s-%s.%s", kind, at.Format("20060102T150405"), ext)
-		err := writeNew(filepath.Join(dir, name), []byte(m.Content))
+		file := filepath.Clean(filepath.Join(dir, name))
+		if !insideDir(dir, file) {
+			return "", badRequest(fmt.Errorf("%q is not a usable file name", name))
+		}
+		err := writeNew(file, []byte(m.Content))
 		if errors.Is(err, fs.ErrExist) {
 			at = at.Add(time.Second)
 			continue
@@ -164,6 +172,12 @@ func (s *Service) writeMappingFile(peerID string, m Mapping) (string, error) {
 		return name, nil
 	}
 	return "", fmt.Errorf("no free file name in %s", dir)
+}
+
+// insideDir reports whether path, already cleaned, is below root. The peer id
+// and pack type are checked before, so this only makes the bound explicit.
+func insideDir(root, path string) bool {
+	return strings.HasPrefix(path, root+string(filepath.Separator))
 }
 
 // writeNew writes a file that must not exist yet, completely or not at all.
