@@ -54,6 +54,7 @@ plugins=(
     "catalogcrawler:crawler"
     "vcvalidator:validateVC"
     "exchangesync:exchangeSync"
+    "exchangeaction:exchangeAction"
 )
 
 for entry in "${plugins[@]}"; do

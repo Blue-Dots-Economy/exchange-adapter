@@ -64,6 +64,10 @@ const (
 const (
 	useSign = "sign"
 	useEncr = "encr"
+
+	// algX25519 marks an encryption key where the registry carries the purpose
+	// in alg (the Blue Dots Participant schema allows no use).
+	algX25519 = "x25519"
 )
 
 // keyEncodingPrefix labels the encoding of a published key value, e.g.
@@ -293,7 +297,19 @@ func (k key) publicKey() string {
 // explicitly non-signing use is refused, so an encryption key's osid arriving in
 // a signing header is reported as exactly that rather than as a missing key.
 func (k key) isSigning() bool {
+	if k.isEncryption() {
+		return false
+	}
 	return k.Use == "" || strings.EqualFold(k.Use, useSign)
+}
+
+// isEncryption reports whether this key is an encryption key: by use, or, in a
+// registry whose schema has no use and carries the purpose in alg, by alg.
+func (k key) isEncryption() bool {
+	if k.Use != "" {
+		return strings.EqualFold(k.Use, useEncr)
+	}
+	return strings.EqualFold(k.Algorithm, algX25519)
 }
 
 type eqFilter struct {
@@ -647,7 +663,7 @@ func toSubscription(p participant, k key, status string) model.Subscription {
 // against.
 func encryptionKey(p participant) string {
 	for _, k := range p.Keys {
-		if strings.EqualFold(k.Use, useEncr) && strings.EqualFold(k.Status, statusActive) {
+		if k.isEncryption() && strings.EqualFold(k.Status, statusActive) {
 			return k.publicKey()
 		}
 	}
@@ -776,26 +792,31 @@ func refused(err error) error {
 // CheckCrossNetworkRequester refuses a caller we never agreed to answer, and on
 // a discover one asking beyond the agreement. Reads our own records, not a key
 // lookup, so it holds whether or not the request was signed.
+//
+// Every action needs the agreement, not only a discover (R21-13): an action
+// asks us to do something for the caller, which only an agreement to serve it
+// allows. An action other than a discover also needs the agreement to be in
+// force (an active record). The pack an action names is checked apart, by
+// CheckCrossNetworkAction.
 func (c *Client) CheckCrossNetworkRequester(ctx context.Context, caller, action string, schemaContexts []string) error {
 	if strings.TrimSpace(caller) == "" {
 		return nil
 	}
 
-	agreed, err := c.agreementWith(ctx, caller)
+	var agreed model.Agreement
+	var err error
+	if action == discoverAction {
+		agreed, err = c.agreementWith(ctx, caller)
+	} else {
+		agreed, err = c.activeAgreementWith(ctx, caller)
+	}
 	if err != nil {
 		// A registry we could not ask is not an agreement we can honour.
 		return fmt.Errorf("could not check what we agreed with %s: %w", caller, err)
 	}
-	// No agreement is an ordinary participant -- a provider, our own deployment,
-	// or a caller signature validation will reject anyway -- and no federation
-	// rule applies to its other actions. A discover is different: it asks for our
-	// records, which only an agreement to give gives.
 	if !agreed.Agreed() {
-		if action == discoverAction {
-			log.Infof(ctx, "OAN registry refusing %s: a discover from a network we have no agreement with", caller)
-			return refused(fmt.Errorf("%s is not a network we agreed to give to", caller))
-		}
-		return nil
+		log.Infof(ctx, "OAN registry refusing %s: a %q from a network we have no agreement with", caller, action)
+		return refused(fmt.Errorf("%s is not a network we agreed to give to", caller))
 	}
 
 	if !agreed.IsRequester() {
@@ -811,6 +832,35 @@ func (c *Client) CheckCrossNetworkRequester(ctx context.Context, caller, action 
 	}
 	return agreedToGiveThese(ctx, servedRequest{caller: caller, action: action, schemaContexts: schemaContexts},
 		agreed.RequesterContexts())
+}
+
+// CheckCrossNetworkAction refuses an action on a record whose pack the caller's
+// agreement does not cover: the caller must be a requester under an active
+// agreement, and target (the network, domain and item type of the record
+// acted on) must be one of the packs it may ask for.
+func (c *Client) CheckCrossNetworkAction(ctx context.Context, caller string, target model.ItemScope) error {
+	if strings.TrimSpace(caller) == "" {
+		return refused(errors.New("the action names no caller"))
+	}
+	agreed, err := c.activeAgreementWith(ctx, caller)
+	if err != nil {
+		return fmt.Errorf("could not check what we agreed with %s: %w", caller, err)
+	}
+	if !agreed.IsRequester() {
+		log.Infof(ctx, "OAN registry refusing %s: an action, with no active agreement to give to them (%v)",
+			caller, agreed.Directions())
+		return refused(fmt.Errorf("%s is not a network we agreed to give to", caller))
+	}
+	for _, pack := range agreed.RequesterPacks() {
+		if scope, ok := model.ItemScopeOfPack(pack); ok && scope == target {
+			log.Infof(ctx, "OAN registry %s may act on %s/%s/%s", caller, target.Network, target.Domain, target.ItemType)
+			return nil
+		}
+	}
+	// The refusal names nothing we hold, as agreedToGiveThese does not.
+	log.Infof(ctx, "OAN registry refusing %s: an action on %s/%s/%s, which we did not agree to give",
+		caller, target.Network, target.Domain, target.ItemType)
+	return refused(fmt.Errorf("%s acted on a schema pack we did not agree to give", caller))
 }
 
 // agreedToGiveThese refuses a caller asking beyond what the agreement covers.

@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/beckn-one/beckn-onix/core/module"
 	"github.com/beckn-one/beckn-onix/core/module/handler"
+	"github.com/beckn-one/beckn-onix/pkg/exchange/handshake"
 	"github.com/beckn-one/beckn-onix/pkg/log"
 	"github.com/beckn-one/beckn-onix/pkg/plugin"
 	"github.com/beckn-one/beckn-onix/pkg/plugin/definition"
@@ -261,6 +264,27 @@ func run(ctx context.Context, configPath string) error {
 		// instance, so neither is available unless the background crawler
 		// itself is configured.
 		catalogcrawler.RegisterHandler(crawler)
+		// The Operator's sync (POST /exchanges/{id}/sync) starts the same
+		// on-demand sync as /crawl/sync, on this running crawler.
+		if syncer, ok := crawler.(interface{ SyncNow(string) error }); ok {
+			handshake.SyncNow = func(exchangeID string) error {
+				err := syncer.SyncNow(exchangeID)
+				switch {
+				case errors.Is(err, catalogcrawler.ErrSyncBusy):
+					return handshake.ErrSyncBusy
+				case errors.Is(err, catalogcrawler.ErrSyncOff):
+					return handshake.ErrSyncOff
+				}
+				return err
+			}
+		}
+		// Each sync checks the schemas behind an exchange's agreed packs through
+		// the Operator module's Service (R2.7), built with the server below.
+		if guarded, ok := crawler.(interface {
+			UseSchemaGuard(catalogcrawler.SchemaGuard)
+		}); ok {
+			guarded.UseSchemaGuard(operatorGuard{})
+		}
 	}
 
 	// Initialize HTTP server.
@@ -357,4 +381,37 @@ func addParentIdCtx(ctx context.Context, config *Config) context.Context {
 		log.Warnf(ctx, "Failed to find parent ID in config; add role and subscriber_id to the handler config")
 	}
 	return ctx
+}
+
+// The Operator APIs take a live sample record through the crawler's signed
+// discover. Set here, in main.go, because the image builds this file alone
+// (Dockerfile: go build cmd/adapter/main.go); handshake cannot import the
+// crawler itself (catalogcrawler imports core/module, which imports handshake).
+func init() {
+	handshake.NewSampler = func(ctx context.Context, exchangeID string, keys handshake.Keys, timeout time.Duration) (handshake.SampleFunc, error) {
+		s, err := catalogcrawler.NewSampler(ctx, exchangeID, keys, timeout, slog.New(log.NewSlogHandler()))
+		if err != nil {
+			return nil, err
+		}
+		return s.Sample, nil
+	}
+}
+
+// operatorGuard checks schemas through handshake.Guard, read at each sync: the
+// Operator module that sets it is built after the crawler starts. Without one
+// (no Operator module on this Adapter) every pack syncs, as before R2.7.
+type operatorGuard struct{}
+
+func (operatorGuard) Gate(ctx context.Context, network model.AdmittedNetwork) (map[string]bool, error) {
+	if handshake.Guard == nil {
+		return nil, nil
+	}
+	return handshake.Guard.Gate(ctx, network)
+}
+
+func (operatorGuard) Report(ctx context.Context, networkID, pack string, seen, failed int) bool {
+	if handshake.Guard == nil {
+		return false
+	}
+	return handshake.Guard.Report(ctx, networkID, pack, seen, failed)
 }

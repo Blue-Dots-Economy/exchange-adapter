@@ -1,0 +1,50 @@
+{
+ "seed": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+ "kid": "1-0b3e7a52-6c1d-4f0e-9a8b-2d4c6e8f0a1b",
+ "descriptor": {
+  "version": "1.0",
+  "networkId": "peer.example",
+  "name": "Peer éxchange 😀",
+  "operator": {
+   "name": "Op"
+  },
+  "revision": 3,
+  "status": "Active",
+  "issuedAt": "2026-12-01T10:00:00Z",
+  "operatingProfile": [
+   "BlueDots/v0.1"
+  ],
+  "schemas": [
+   {
+    "itemType": "job_posting_1.0",
+    "url": "https://peer.example/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml",
+    "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+   }
+  ],
+  "services": {
+   "discovery": "https://peer.example/discover"
+  },
+  "projectionTtl": 3600,
+  "ageGatedDomains": [
+   "bluedots/jobs"
+  ],
+  "€": "unicode key",
+  "\r": "cr",
+  "signature": {
+   "keyId": "1-0b3e7a52-6c1d-4f0e-9a8b-2d4c6e8f0a1b",
+   "algorithm": "Ed25519",
+   "value": "pmga58ISeWJFN5mM-74e3THW_i1an9p8EGis_qkn0N5QJFiTFM7R33F9Fkj-07FqFxXBEgHl0oXga6WlO8q3Bg"
+  }
+ },
+ "jwks": {
+  "keys": [
+   {
+    "kty": "OKP",
+    "crv": "Ed25519",
+    "kid": "1-0b3e7a52-6c1d-4f0e-9a8b-2d4c6e8f0a1b",
+    "x": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+   }
+  ]
+ },
+ "canonical": "{\"\\r\":\"cr\",\"ageGatedDomains\":[\"bluedots/jobs\"],\"issuedAt\":\"2026-12-01T10:00:00Z\",\"name\":\"Peer éxchange 😀\",\"networkId\":\"peer.example\",\"operatingProfile\":[\"BlueDots/v0.1\"],\"operator\":{\"name\":\"Op\"},\"projectionTtl\":3600,\"revision\":3,\"schemas\":[{\"itemType\":\"job_posting_1.0\",\"sha256\":\"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\",\"url\":\"https://peer.example/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml\"}],\"services\":{\"discovery\":\"https://peer.example/discover\"},\"status\":\"Active\",\"version\":\"1.0\",\"€\":\"unicode key\"}"
+}

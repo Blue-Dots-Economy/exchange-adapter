@@ -318,10 +318,12 @@
       "pattern": "^[a-z0-9][a-z0-9._:-]{2,252}$"
     },
     "Status": {
+      "description": "active: traffic flows. suspended: an Operator stopped all traffic; the agreement is kept, so resume restores it. inactive: no direction agreed (Release 1 suspend).",
       "type": "string",
       "enum": [
         "active",
-        "inactive"
+        "inactive",
+        "suspended"
       ]
     },
     "ParticipantType": {

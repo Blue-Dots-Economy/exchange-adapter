@@ -1,0 +1,38 @@
+# Local stand-in for the API host's ingress rule (R2.1-R2.3 W10; Helm H1 in a
+# deployment; update-status added by R2.5 W12, C119): the perform paths and
+# update-status go to the Exchange Adapter's action entry,
+# every other API call to signals-api. The web app's API URL points here
+# (signals-dpg local-setup/ui-config.a.js, ui-config.b.js).
+#
+# Preflights go to signals-api, which answers CORS; the action entry takes POST
+# only and passes signals-api's CORS headers back on the answer. Upstreams are
+# resolved per request, so this starts even when signals-api is not up yet.
+# Rendered by the nginx image's envsubst at start.
+
+map $request_method $perform_upstream {
+    OPTIONS ${SIGNALS_API_UPSTREAM};
+    default ${ADAPTER_UPSTREAM};
+}
+
+server {
+    listen 80;
+    resolver 127.0.0.11 valid=10s;
+
+    # Support attachments are the largest bodies; signals-api sets its own limits.
+    client_max_body_size 20m;
+
+    proxy_set_header Host              $http_host;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    location ~ ^/api/v1/action/(perform(/bulk)?|update-status)$ {
+        # One message per exchange entry, each up to the Adapter's confirmTimeout.
+        proxy_read_timeout 120s;
+        proxy_pass http://$perform_upstream;
+    }
+
+    location / {
+        set $signals_api ${SIGNALS_API_UPSTREAM};
+        proxy_pass http://$signals_api;
+    }
+}

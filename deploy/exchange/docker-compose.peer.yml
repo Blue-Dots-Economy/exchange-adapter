@@ -1,0 +1,15 @@
+# Two-stack demo only (EXCHANGE_TOPOLOGY=peer): merged over docker-compose.yml,
+# it makes the exchange network and CA volume shared by both stacks, so they
+# reach each other on bluedots-exchanges and trust the same local CA in
+# bluedots-exchange-tls. Create both once:
+#   docker network create bluedots-exchanges
+#   docker volume create bluedots-exchange-tls
+networks:
+  exchanges:
+    name: bluedots-exchanges
+    external: true
+
+volumes:
+  exchange-tls:
+    name: bluedots-exchange-tls
+    external: true

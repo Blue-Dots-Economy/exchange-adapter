@@ -1,189 +1,90 @@
-# Blue Dots Exchange Adapter
+# Exchange Adapter
 
 ## What this is
 
 This repository is a fork of the OAN network adapter
 ([OpenAgriNet/network-adapter](https://github.com/OpenAgriNet/network-adapter)),
-used as the Blue Dots exchange adapter. Every message between exchanges is
-signed by the sender and verified by the receiver. Signing keys are held in
-Vault; public keys are published in a Sunbird RC registry.
+used as an exchange adapter. Every message between exchanges is signed by the
+sender and verified by the receiver. Signing keys are held in Vault; public keys
+are published in a Sunbird RC registry.
 
 The code is upstream's. Names a user or operator sees come from config (see
-Exchange settings), so the code keeps upstream's names as defaults.
+Exchange settings), so the code keeps upstream's names as defaults. This page
+covers the exchange code of this repository; the documents each exchange
+publishes are in [HANDSHAKE-DOCUMENTS.md](HANDSHAKE-DOCUMENTS.md).
 
-## Local stack
-
-Two Blue Dots stacks simulate two deployments, each with its own exchange:
-
-| Stack | Compose project | Exchange | Signals |
-|---|---|---|---|
-| A | `signals-dpg` | `exchange-a.local` | postgres, redis, API, UI |
-| B | `signals-dpg-b` (settings in `stack-b.env`) | `exchange-b.local` | postgres, redis, API, UI (port 3000) |
-
-`deploy/exchange/docker-compose.yml` is one exchange: front door (TLS), adapter,
-registry and Vault. Its registry keeps data in its stack's Postgres and its
-adapter caches lookups in its stack's Redis, so it runs through
-`signals-dpg/local-setup/docker-compose.exchange.yml` (signals-dpg
-`LOCAL_SETUP.md` §8), with signals-dpg cloned next to `exchange-adapter/` (or `EXCHANGE_ADAPTER_DIR` set). The
-stacks meet only on the Docker network `bluedots-exchanges` and trust each other
-through the CA in the volume `bluedots-exchange-tls`.
-
-```sh
-cd <parent>/signals-dpg/local-setup
-docker network create bluedots-exchanges          # once
-docker volume create bluedots-exchange-tls        # once
-docker compose -f docker-compose.exchange.yml build exchange-adapter
-docker compose -f docker-compose.exchange.yml up -d
-docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
-  -f docker-compose.exchange.yml --profile keycloak up -d
-curl -s localhost:8092/health     # "service":"bluedots-exchange-adapter"
-```
-
-| Service (container in A / B) | Host port A / B | Purpose |
-|---|---|---|
-| `exchange-adapter` (`exchange-a-adapter` / `exchange-b-adapter`) | `8092` / `8093` | Adapter; config `deploy/exchange/config/<prefix>.yaml` |
-| `exchange-edge` | `8443` / `8444` | Front door on `https://<exchangeId>`: the published documents, schemas, mappings and `/discover` |
-| `exchange-registry` | `8094` / `8095` | Sunbird RC v2.1.0, database `registry` in its stack's Postgres; schemas in `deploy/exchange/registry/schemas/` |
-| `exchange-vault` | `8200` / `8201` | Vault in dev mode (in memory); root token `exchange-local-root` |
-| `exchange-vault-init`, `exchange-keygen`, `exchange-certs`, `exchange-registry-dbinit` | - | One-shot: AppRoles, keyset, the shared CA and this exchange's certificate, registry database |
-| `exchange-handshake` | - | `handshake.py`, run on demand (Handshake) |
-| `exchange-stub-upstream` | - | Receives the purge unless pointed at signals-search; returns 200 |
-
-Only the front doors are meant for other exchanges. The adapter ports are
-published for local testing: `/exchange/v1/caller/` takes unsigned requests.
-
-After the handshake below, send a message from A to B through A's caller:
-
-```sh
-curl -s -X POST localhost:8092/exchange/v1/caller/discover \
-  -H 'Content-Type: application/json' -d @deploy/exchange/test/discover-a-to-b.json
-```
-
-Run all checks (signatures, agreement, suspend, re-admit, remove, purge):
-
-```sh
-./deploy/exchange/test/run.sh        # a few minutes; QUICK=1 runs the signature checks only
-```
+| Path | What |
+|---|---|
+| `deploy/exchange/docker-compose.yml` | One exchange: front door (TLS), Adapter, registry, OpenBao. A stack's compose includes it |
+| `deploy/exchange/config/exchange.yaml` | The Adapter config template, filled in from the stack's settings by `exchange-config` |
+| `deploy/exchange/federation/` | `handshake.py` and `exchange-keygen` (origin and changes in `SOURCE`) |
+| `deploy/exchange/mappings/` | Example mappings and their sample records |
+| `deploy/exchange/test/run.sh` | All checks against two running exchanges (handshake, signatures, suspend, resume, remove, sync, purge); `QUICK=1` runs the signature checks only |
 
 ## Handshake
 
-Documents each exchange publishes, with samples, and what `admit` stores:
-[HANDSHAKE-DOCUMENTS.md](HANDSHAKE-DOCUMENTS.md).
+Each exchange's network admin connects, approves, suspends, resumes and removes
+agreements through the Adapter's Operator APIs (`/exchange/v1/operator/`),
+which a console calls. Every change is recorded as a `HandshakeEvent` in the
+registry. The other exchange approves a request before any data flows.
 
-`handshake.py` connects, suspends and removes other exchanges. It is
-OpenAgriNet's federation tool, copied with its user-facing names made
-configurable, plus Blue Dots commands (`deploy/exchange/federation/`; origin and
-changes in `SOURCE`). Run it as the exchange it acts for:
-
-```sh
-docker compose -f docker-compose.exchange.yml run --rm exchange-handshake <command>      # A
-docker compose -p signals-dpg-b --env-file .env --env-file stack-b.env \
-  -f docker-compose.exchange.yml run --rm exchange-handshake <command>                  # B
-```
+At every start the `exchange-init` container runs `handshake.py init`: it
+registers this exchange and publishes it once. `handshake.py` also keeps the
+command-line route, for recovery:
 
 | Command | What it does |
 |---|---|
-| `register` | Creates our own registry entry from the Vault keyset, and one schema pack per item schema signals serves. Create only; re-run after signals adds an item schema. |
-| `publish` | Signs and writes our documents: `/.well-known/exchange`, `jwks.json`, `schema-packs.json`, and each item schema under `/schemas/`. Re-run after any change to our entry or to signals' item schemas. |
-| `verify --network-id <id>` | Fetches a peer's documents and checks their signature. Changes nothing. |
-| `admit --network-id <id> --direction source\|requester --schema-packs <urls\|all>` | Files the peer from its documents and records one direction: `source` = we read from them, `requester` = they may read from us. Run on both sides. Admitting a suspended peer makes it active again. With `source`, `--map <peer pack> <our pack> [<mapping url>]` records how the peer's records are stored here; repeatable. |
-| `refresh --network-id <id>` | Re-reads an admitted peer's documents (new key, new revision) |
-| `suspend --network-id <id> --direction source\|requester` | Withdraws one direction; with none left the peer is `inactive` and its calls are rejected. Withdrawing `source` purges its records in signals-search. |
-| `remove --network-id <id>` | Deletes the peer's entry and purges its records in signals-search |
-| `list` | Peers in our registry, with status and directions |
+| `init` | `register`, then `publish` once. When a descriptor with the key store's key is already published it prints `<exchange id> is already published at revision <n>; nothing to do`; documents with another key are published again. Projection TTL: `EXCHANGE_PROJECTION_TTL` (default 7200) |
+| `register` | Creates our own registry entry from the Vault keyset (signing key, and the X25519 encryption key when the keyset has one), and one schema pack per item schema the exchange serves. Create only |
+| `publish` | Signs and writes our documents: `/.well-known/exchange`, `jwks.json` (signing key and the `use: enc` key), and each item schema under `/schemas/`, listed with its SHA-256 in the descriptor's `schemas` |
+| `verify --network-id <id>` | Fetches a peer's documents and checks their signature. Changes nothing |
+| `purge --network-id <id>` | Deletes the records copied from a peer, after a suspend or remove whose purge failed |
+| `admit`, `suspend`, `remove`, `list`, `refresh` | Command-line agreements, for recovery. Do not mix them with the Operator APIs on one peer. `suspend` here withdraws one direction and leaves the peer `inactive`, which the Operator APIs cannot resume |
 
-Connect A and B:
-
-| Step | Command (in A's or B's stack) |
-|---|---|
-| 1 | `register` on A and on B |
-| 2 | `publish` on A and on B |
-| 3 | On A: `admit --network-id exchange-b.local --direction source --schema-packs all`, then `--direction requester` |
-| 4 | On B: the same for `exchange-a.local` |
-
-Every command appends a JSON line (time, command, exchange id, direction,
-status before and after, result) to `/var/log/exchange/handshake.log`
-in the stack's `exchange-handshake-log` volume.
+The purge calls `DELETE /v1/exchanges/<id>/records` on signals-search with the
+Adapter's token (Adapter service auth). It goes to the stack's stub unless
+`EXCHANGE_SIGNALS_SEARCH_URL` is set when the command runs;
+`EXCHANGE_KEYCLOAK_TOKEN_URL` overrides the token endpoint.
 
 ### Schemas and mappings
 
 Each exchange serves its own item schemas, read from the signals API
 (`SIGNALS_API_URL`, `/api/v1/network/schemas`). `publish` writes a schema file
-for every item schema of the network, and advertises in `schema-packs.json` only
-those the exchange serves (`served: true`), never copies or exchange-only domains
-(R1.9 R9-8): it adds a registry `SchemaRegistry` row for a newly served schema and
-sets the row of one no longer served `inactive`.
+for every item schema of the network, and lists in the descriptor only those the
+exchange serves (`served: true`).
 
 | Path on `https://<exchangeId>` | Content |
 |---|---|
 | `/schemas/<network>/<domain>/<item_type>/attributes.yaml` | The item's JSON Schema; this URL is the schema pack |
 | `/schemas/<network>/<domain>/<item_type>/context.jsonld` | The pack's name in agreements and in a discover's `schemaContext` |
-| `/mappings/...` | Files in `deploy/exchange/mappings/<exchangeId>/` |
+| `/mappings/<peer>/<file>` | Mappings saved through the Operator API (a new file `<item type>-<UTC time>.<yaml\|json>` per save), else files placed in `deploy/exchange/mappings/<exchangeId>/` |
 
-When a peer's schema differs from ours, the receiving exchange's Operator writes
-a JSONata mapping file (the `jsonmapper` format) from the peer's schema to ours,
-places it in `deploy/exchange/mappings/<exchangeId>/`, and records it when
-admitting the peer as a source:
-
-```sh
-admit --network-id exchange-b.local --direction source --schema-packs all \
-  --map https://exchange-b.local/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml \
-        https://exchange-a.local/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml \
-        https://exchange-a.local/mappings/exchange-b.local/job_posting_1.0.yaml
-```
-
-`deploy/exchange/mappings/mappings_test.go` runs every mapping file on a sample
-record (`go test ./deploy/exchange/mappings/`); a file that fails there would stop
-the sync of its pack.
-
-The mapping is stored in the source agreement (`federationRole.source.schemaMappings`).
-Admitting again replaces the entry for a pack named in `--map` and keeps the others.
-A pack without an entry is stored as is under the item type of the same name. The
-sync applies the mapping (Sync, below), and stores the copy with the target pack
-(`mapTo`) as its `item_schema_url`.
-
-| Rule at `admit --direction source` | Refused with |
-|---|---|
-| A `--map` target must be an item schema of this exchange's network, served or exchange-only (R1.8) | `not an item schema of this exchange's network` |
-| A pack whose item type this network does not have needs `--map` | `this exchange's network has no item schema …; name a target with --map` |
-| A pack landing in a domain this network age-gates (`guardian_consent_required`, true when absent) needs the source to state the same for its domain: `ageGatedDomains` in its descriptor, which `publish` writes from the served domains | `… is age-gated here, and … does not state that it age-gates …` |
-
-#### Writing a mapping
+When a peer's schema differs from ours, the receiving exchange maps it (JSONata,
+the `jsonmapper` format) from the peer's schema to ours. The mapping is stored in
+the source agreement (`federationRole.source.schemaMappings`); a pack without one
+is stored as is under the item type of the same name. The sync applies it and
+stores the copy with the target pack (`mapTo`) as its `item_schema_url`.
 
 | Step | How |
 |---|---|
-| Input | `{"record": <record>}`: the source's shared record. `item_state` holds its public fields and the masks it shares (R1.6): a private field can only be passed through as its mask, never converted. |
+| Input | `{"record": <record>}`: the source's shared record. `item_state` holds its public fields and the masks it shares: a private field can only be passed through as its mask |
 | Output | `item_state` in the target's field names, and `item_locations` |
-| Enum values | Map every source value explicitly (`$lookup` on an object). A value the mapping does not know gives no field: when that field is required by the target, the record does not fit (R1.9 G6). Map unknown values to a target value, or refuse them in `required`. |
-| Dry run | `go run ./cmd/maptest -mapping <file or URL> -record <record.json> -schema <target item schema.json>` runs `required` and `response` as the sync does and checks the result against the target schema (declared fields, types, enum values, required fields that are not private). Exit status 1 when it does not fit. |
-| Sample | A mapping from another item type or version carries `<name>.sample.json` beside it; `go test ./deploy/exchange/mappings/` runs each file on its sample. |
+| Enum values | Map every source value explicitly (`$lookup` on an object). A value the mapping does not know gives no field; when the target requires that field, the record does not fit |
+| Check | `POST /exchange/v1/operator/mappings/check` compiles a mapping as the sync would |
+| Test | `POST /exchange/v1/operator/mappings/test` runs it on one live record of the peer, or on a `sample` record sent with the call |
+| Dry run | `go run ./cmd/maptest -mapping <file or URL> -record <record.json> -schema <target item schema.json>`; exit status 1 when the result does not fit |
+| Samples | `go test ./deploy/exchange/mappings/` runs each mapping file on its `<name>.sample.json` |
 
-#### Upgrading an item type
-
-| Step | Action |
+| Rule when a pack is admitted as a source | Refused with |
 |---|---|
-| 1 | The source exchange serves the new item type (e.g. `job_posting_2.0`) and runs `publish`: the new pack is advertised, the old one is no longer |
-| 2 | Each exchange copying from it runs `refresh` (it lists packs it holds that are no longer published), writes a mapping to its own item type, and admits again with `--schema-packs <new pack> --map <new pack> <our pack> <mapping>` |
-| 3 | Copies held under the old pack expire at `projectionTtl` or are deleted by the next complete sync; records the source still holds under its old item type are not served or shared (R1.9 Q57) |
-
-The purge calls `DELETE /v1/exchanges/<id>/records` on signals-search with the
-`exchange-adapter` service user's API key. It goes to the stack's stub unless
-both variables below are set when the command runs:
-
-| Variable | Value |
-|---|---|
-| `EXCHANGE_SIGNALS_SEARCH_URL` | `http://signals-search-api:3100` (signals-search started with `--profile search` in that stack) |
-| `EXCHANGE_SIGNALS_SEARCH_API_KEY` | That stack's `exchange-adapter` key, printed by `pnpm --filter api db:seed:services` in signals-dpg |
-
-`run.sh` reads A's values as `EXCHANGE_A_SIGNALS_SEARCH_URL` and
-`EXCHANGE_A_SIGNALS_SEARCH_API_KEY`; with both set and A's signals-search running,
-it also checks that `remove` on A deletes B's copies from signals-search. B's
-purge always goes to B's stub.
+| A mapping target must be an item schema of this exchange's network | `not an item schema of this exchange's network` |
+| A pack whose item type this network does not have needs a mapping | `this exchange's network has no item schema …; name a target with --map` |
+| A pack landing in a domain this network age-gates needs the source to age-gate its domain too (`ageGatedDomains` in its descriptor) | `… is age-gated here, and … does not state that it age-gates …` |
 
 ## Sync
 
 Each exchange copies the shareable records of every exchange it admitted as a
-source into its own signals-search. The Crawler does it, inside the adapter.
+source into its own signals-search. The Crawler does it, inside the Adapter.
 
 ```mermaid
 sequenceDiagram
@@ -195,11 +96,11 @@ sequenceDiagram
   loop each source pack, each page of 100
     CA->>EB: signed discover: one schemaContext, pagination
     EB->>RB: /exchange/v1/receiver/discover
-    RB->>RB: validateSign, checkCrossNetworkRequester
-    RB->>SB: POST /v2/discover, Adapter key (sync)
+    Note over RB: validateSign, checkCrossNetworkRequester
+    RB->>SB: POST /v2/discover, Adapter token (sync)
     SB-->>RB: items, meta
     RB-->>CA: signed on_discover: items, meta
-    CA->>CA: mapping, when the agreement names one
+    Note over CA: mapping, when the agreement names one
     CA->>SA: POST /v1/publish (syncRunId, ttlSeconds = projectionTtl)
   end
   CA->>SA: POST /v1/publish complete: true
@@ -207,11 +108,10 @@ sequenceDiagram
 
 | Part | Where |
 |---|---|
-| Message between exchanges | The signals-search sync request and response inside a signed Beckn `context`: A sends `message: {intent, pagination: {limit, offset}}`; B calls signals-search `/v2/discover` with its Adapter key, which makes it a sync, and answers signals-search's `message: {items[], meta}` unchanged |
-| B's answer | Step `exchangeSync` in the receiver. The item type comes from the one pack in `schemaContext`, which `checkCrossNetworkRequester` has checked against A's agreement, never from the message. |
-| A's copy | One run per exchange and pack (`syncRunId`). Records are kept for the source's `projectionTtl`. `complete: true` after a clean walk deletes what B no longer returns; a walk, publish or mapping file that fails sends no `complete`, so nothing is deleted. |
-| Mapping | `required`, then `response`, of the agreed mapping file on `{"record": …}`; the result gives `item_state` and `item_locations`. A record that fails is skipped and counted. |
-| Expiry | `publish --projection-ttl <seconds>` on the source; locally 3600 |
+| B's answer | Step `exchangeSync` in the receiver. The item type comes from the one pack in `schemaContext`, checked against A's agreement, never from the message |
+| A's copy | One run per exchange and pack (`syncRunId`). Records are kept for the source's `projectionTtl`. `complete: true` after a clean walk deletes what B no longer returns; a walk, publish or mapping that fails sends no `complete`, so nothing is deleted |
+| Mapping | `required`, then `response`, of the agreed mapping on `{"record": …}`. A record that fails is skipped and counted |
+| Schema check | Before copying, the Crawler checks each pack's schema against the SHA-256 the source published. A breaking change, or too many failing records, pauses that pack (`sync_paused` in History) until the Operator API resumes it |
 
 Crawler settings (`plugins.crawler.config`):
 
@@ -219,29 +119,71 @@ Crawler settings (`plugins.crawler.config`):
 |---|---|---|
 | `participantId` | - | This exchange's id |
 | `federationEnabled` | `false` | `"true"` runs the sync |
-| `signingKeyFrom` | `config` | `keyManager`: sign with the keyset of the top-level `plugins.keyManager` (Vault); ADR-0005 |
+| `signingKeyFrom` | `config` | `keyManager`: sign with the keyset of `plugins.keyManager` (Vault); ADR-0005 |
 | `federationSink` | `beckn` | `signalsSearch`: publish to signals-search |
-| `signalsSearchUrl`, `signalsSearchApiKeyEnv` | - | signals-search, and the environment variable holding the `exchange-adapter` key |
+| `signalsSearchUrl` | - | signals-search |
+| `tokenUrl`, `clientId`, `clientSecretEnv` | - | The Adapter's token (Adapter service auth) |
 | `federationRefreshSeconds` | `900` | Interval for every source exchange |
 | `federationRefresh.<exchangeId>` | - | Interval for one exchange |
 | `federationPageSize` | `100` | Records per page (signals-search's maximum) |
+| `catalogIntervalSeconds` | `30` | How often the Crawler checks what is due |
 
 An exchange is synced again after its interval, never later than half its
-`projectionTtl`. The Crawler checks every 30 s (`catalogIntervalSeconds`), and
-syncs one exchange at a time. To sync one now:
+`projectionTtl`, one exchange at a time. To sync one now:
 
 ```sh
 curl -s -X POST localhost:8092/crawl/sync -H 'Content-Type: application/json' \
   -d '{"exchangeId":"exchange-b.local"}'     # 202 started; 409 while a sync runs
 ```
 
-`/crawl/` is on the adapter's internal port only, never on the front door.
+`/crawl/` is on the Adapter's internal port only. The Operator API's
+`POST /exchange/v1/operator/exchanges/{id}/sync` starts the same sync.
 
-`exchangeSync` takes `signalsSearchUrl`, `signalsSearchApiKeyEnv` and
-`timeoutSeconds` (default 10). Locally both read the key from
-`SIGNALS_SEARCH_API_KEY`, set from `EXCHANGE_SIGNALS_SEARCH_API_KEY` in each stack;
-until it is set, signals-search refuses the calls and nothing is copied. With a
-live job posting on B, `run.sh` checks that A holds a copy of each.
+## Adapter service auth
+
+Every call the Adapter makes to signals-dpg or signals-search carries a Keycloak
+client-credentials token of the client `exchange-adapter`. No API key.
+
+| Call | Header |
+|---|---|
+| Sync (`/v2/discover`), publish and purge on signals-search | `Authorization: Bearer <token>` |
+| Peer route and update-status on signals-dpg | `Authorization: Bearer <token>` |
+| Action entry forwarding a user's request to signals-dpg | `x-exchange-service-token: Bearer <token>`; the user's own headers pass unchanged |
+
+`tokenUrl`, `clientId` and `clientSecretEnv` are set in every module that calls
+these services (YAML anchor `serviceToken`); the secret is read from
+`EXCHANGE_ADAPTER_CLIENT_SECRET`. The token's issuer must be the one signals-dpg
+and signals-search check.
+
+## Action messages
+
+A user on exchange A acts on a copy of a record held by exchange B. The Adapter's
+action entry takes the user's request, signals-dpg prepares it, and the Adapters
+carry it as signed Beckn messages:
+
+| Message | From → to | Carries |
+|---|---|---|
+| `confirm` / `on_confirm` | A → B, answered in the same call | The action, `transactionId` = A's `action_id` |
+| `on_status` | B → A | B's status, and B's contact when the status reveals it |
+| `update` | A → B | A's user's contact, once, after a revealing status |
+| `cancel` / `on_cancel` | A → B | A withdraws before B answers |
+
+Every message's `message.action` is encrypted to the receiving exchange; `context`
+stays in clear for routing and checks, and the signature covers the ciphertext.
+
+| Item | Value |
+|---|---|
+| Envelope | `{"alg": "HPKE-X25519-SHA256-AES256GCM", "kid", "enc", "ct"}` in place of `message.action` |
+| Cipher | HPKE (RFC 9180) base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM; `info` = `bluedots-exchange-action-v1` |
+| Bound to | `senderId\|receiverId\|transactionId\|messageId\|action` as associated data |
+| Receiver's key | The `use: enc` key in its signed JWKS and registry entry (`EncrPublicKey` lookup) |
+| No key for the receiver | Not sent: `EXCHANGE_NOT_ADMITTED` |
+| Payload does not open | NACK `ENCRYPTION_FAILED` |
+
+| Message | Retried when | Schedule |
+|---|---|---|
+| `on_status`, `update`, `confirm` | No acknowledgement (`confirm` while the action is still `requested`) | Kept in the Adapter's Redis, encrypted to this exchange's own key. First retry after 30 s, then doubling up to 1 hour, for 24 hours |
+| `cancel` | Never: the user sees `EXCHANGE_UNAVAILABLE` | - |
 
 ## Signing and verification
 
@@ -254,12 +196,12 @@ live job posting on B, `run.sh` checks that A holds a copy of each.
 |---|---|---|
 | No `Authorization` header | `AUT_SIGNATURE_MISSING` | 401 |
 | Body changed after signing, wrong key, expired signature | `AUT_SIGNATURE_INVALID` | 401 |
-| Sender or key id not in the registry (never admitted, or removed) | `AUT_SUBSCRIBER_NOT_FOUND` | 401 |
-| Sender not `active` (suspended in both directions) | `AUT_KEY_EXPIRED_OR_REVOKED` | 401 |
+| Sender or key id not in the registry | `AUT_SUBSCRIBER_NOT_FOUND` | 401 |
+| Sender not `active` | `AUT_KEY_EXPIRED_OR_REVOKED` | 401 |
 | `schemaContext` outside the sender's `federationRole.requester` | `AUT_UNAUTHORIZED_ACTION` | 400 |
 
-The receiver caches registry lookups in Redis (keys `registry_lookup_*`) for
-`cacheTTL` (60 s locally), so a suspension or removal applies within that time.
+The receiver caches registry lookups in Redis (`registry_lookup_*`) for
+`cacheTTL`, so a suspension or removal applies within that time.
 
 ## Keys
 
@@ -268,9 +210,9 @@ The receiver caches registry lookups in Redis (keys `registry_lookup_*`) for
 | Vault path | `<vaultPath>/<exchangeId>`; `vaultPath` defaults to `secret/data/keys` (KV v2) |
 | Fields | `uniqueKeyID`, `signingPublicKey`, `signingPrivateKey`, `encrPublicKey`, `encrPrivateKey` |
 | Adapter login | AppRole from `VAULT_ROLE_ID`, `VAULT_SECRET_ID`; read-only policy on its own path |
-| Expired token | The adapter logs in again and retries once |
-| Key id in signatures | The keyset's `uniqueKeyID`, `1-<uuid>`: the `osid` of the signing key in our own registry. `register` files it there; a peer's `admit` files it under the same `osid`. |
-| Create keys | `exchange-keygen` (in the image): needs `EXCHANGE_ID`, `VAULT_ADDR`, AppRole env; never overwrites; prints the public keys as JSON |
+| Expired token | The Adapter logs in again and retries once |
+| Key id in signatures | The keyset's `uniqueKeyID`, `1-<uuid>`: the `osid` of the signing key in our own registry |
+| Create keys | `exchange-keygen`: needs `EXCHANGE_ID`, `VAULT_ADDR`, AppRole env; never overwrites; prints the public keys as JSON |
 
 ## Exchange settings
 
@@ -278,12 +220,12 @@ The receiver caches registry lookups in Redis (keys `registry_lookup_*`) for
 |---|---|---|---|---|
 | `serviceName` | top level | `beckn-adapter` | `bluedots-exchange-adapter` | `service` in the `/health` response |
 | `serviceName` | `plugins.otelsetup.config` | `beckn-onix` | `bluedots-exchange-adapter` | `service.name` on metrics and traces |
-| `metricNamePrefix` | `plugins.otelsetup.config` | empty (names unchanged) | `exchange` | `onix_*` and `beckn_*` metrics are exported as `exchange_*` |
+| `metricNamePrefix` | `plugins.otelsetup.config` | empty | `exchange` | `onix_*` and `beckn_*` metrics are exported as `exchange_*` |
 | `namespace` | a module's `payloadStore.config` | `onix` | `exchange` | Redis key prefix `payload:<namespace>:…` |
 | `vaultPath` | a module's `keyManager.config` | `secret/data/keys` | `secret/data/keys` | Where keysets are read |
 | `disableRemoteRefresh` | `pluginManager.becknConstants` | `false` | `true` | No fetch of upstream protocol constants at startup |
 
-With a setting left out, the adapter behaves exactly as upstream.
+With a setting left out, the Adapter behaves exactly as upstream.
 
 ## Working with upstream
 
@@ -295,20 +237,13 @@ With a setting left out, the adapter behaves exactly as upstream.
   text) as upstream has them.
 - Put exchange files in their own places: `config/exchange-*.yaml`,
   `deploy/exchange/`, `docs/exchange/`.
-- Run `make build test` and `make check-names` before pushing. `check-names`
-  fails when exchange config or deploy files contain `beckn`, `oan`,
-  `openagrinet` or `onix` (copied OpenAgriNet files, upstream config keys and
-  Go import paths excepted), or when `config/exchange-adapter.yaml` does not
-  set `serviceName` and `metricNamePrefix`.
+- Run `make build test` and `make check-names` before pushing.
 
-## Plans
+## Related
 
-Implementation plans per story are in [`docs/plans/`](../plans/).
-
-## Upstream docs
-
-For everything else, see upstream's docs in the repository root:
-
-- [README.md](../../README.md): overview and architecture
-- [SETUP.md](../../SETUP.md): setting up a deployment
-- [CONFIG.md](../../CONFIG.md): every config key
+| What | Where |
+|---|---|
+| Implementation plans per story | [`docs/plans/`](../plans/) |
+| Upstream docs | [README.md](../../README.md), [SETUP.md](../../SETUP.md), [CONFIG.md](../../CONFIG.md) |
+| The console's Exchange pages | aggregator-dpg `docs/exchange/OPERATOR-CONSOLE.md` |
+| Running two exchanges locally | aggregator-dpg `local-setup/exchange-demo/README.md` |

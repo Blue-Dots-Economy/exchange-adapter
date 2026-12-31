@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/beckn-one/beckn-onix/pkg/model"
-	"github.com/beckn-one/beckn-onix/pkg/plugin/definition"
 	"github.com/beckn-one/beckn-onix/pkg/plugin/implementation/signer"
 	"github.com/google/uuid"
 )
@@ -110,6 +109,11 @@ type networkCallerConfig struct {
 	pageSize      int
 }
 
+// keysetReader is what signing needs from a key manager.
+type keysetReader interface {
+	Keyset(ctx context.Context, keyID string) (*model.Keyset, error)
+}
+
 // signingKeys returns the private key to sign with and its key id.
 type signingKeys func(ctx context.Context) (privateKey, keyID string, err error)
 
@@ -151,7 +155,7 @@ func newNetworkCaller(ctx context.Context, cfg networkCallerConfig, log *slog.Lo
 // useKeyManager signs with the keyset the key manager holds for this exchange,
 // read for every discover so a rotated key is used at once, as the sign step
 // reads it for every message.
-func (c *networkCaller) useKeyManager(km definition.KeyManager) {
+func (c *networkCaller) useKeyManager(km keysetReader) {
 	c.keys = func(ctx context.Context) (string, string, error) {
 		ks, err := km.Keyset(ctx, c.cfg.networkID)
 		if err != nil {

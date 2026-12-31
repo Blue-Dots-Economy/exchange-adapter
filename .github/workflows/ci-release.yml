@@ -37,7 +37,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Blue Dots: publish only tags cut on main, develop or bluedots-exchange.
+  # Blue Dots: publish only tags cut on main, develop, bluedots-exchange or
+  # bluedots-exchange-r2 (Release 2, R2.6 D14).
   # A push trigger cannot filter tags by branch -- a tag names a commit, not a
   # branch -- so this checks the tagged commit is on one of them before any
   # image is built.
@@ -52,16 +53,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Tagged commit is on main, develop or bluedots-exchange
+      - name: Tagged commit is on an allowed branch
         run: |
           set -euo pipefail
-          for branch in main develop bluedots-exchange; do
+          for branch in main develop bluedots-exchange bluedots-exchange-r2; do
             if git merge-base --is-ancestor "$GITHUB_SHA" "origin/$branch" 2>/dev/null; then
               echo "$GITHUB_REF_NAME is on $branch"
               exit 0
             fi
           done
-          echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main, develop or bluedots-exchange; no image is published"
+          echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main, develop, bluedots-exchange or bluedots-exchange-r2; no image is published"
           exit 1
 
   build-artifact:

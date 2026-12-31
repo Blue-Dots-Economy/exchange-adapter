@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -178,14 +179,71 @@ func TestARunOfAnExchangeWithNoRecordsStillCloses(t *testing.T) {
 	t.Parallel()
 
 	// Nothing skipped and nothing sent: the other exchange holds none, so the
-	// copies it no longer holds are deleted.
+	// copies it no longer holds are deleted. signals-search deletes only for a
+	// run it knows, so an empty page opens the run before it is closed.
 	out := &recordingSink{}
 	crawl, _ := syncCrawl(pagesAsker{}, out, time.Hour)
 	if err := crawl.run(context.Background()); err != nil {
 		t.Fatalf("run() returned an unexpected error: %v", err)
 	}
-	if len(out.calls) != 1 || !out.calls[0].Complete {
-		t.Fatalf("publishes = %+v, want one closing call", out.calls)
+	if len(out.calls) != 2 || out.calls[0].Complete || len(out.calls[0].Records) != 0 || !out.calls[1].Complete ||
+		out.calls[0].SyncRunID != out.calls[1].SyncRunID {
+		t.Fatalf("publishes = %+v, want an empty opening page, then the closing call of the same run", out.calls)
+	}
+}
+
+// tooLargeSink refuses, as too large, any page of more than max records.
+type tooLargeSink struct {
+	recordingSink
+	max int
+}
+
+func (s *tooLargeSink) Publish(ctx context.Context, req sink.SearchPublish) (sink.SearchResult, error) {
+	if len(req.Records) > s.max {
+		s.calls = append(s.calls, req)
+		return sink.SearchResult{}, fmt.Errorf("publish: %w", sink.ErrTooLarge)
+	}
+	return s.recordingSink.Publish(ctx, req)
+}
+
+func TestAPageRefusedAsTooLargeIsSentInHalves(t *testing.T) {
+	t.Parallel()
+
+	out := &tooLargeSink{max: 1}
+	crawl, _ := syncCrawl(pagesAsker{pages: [][]json.RawMessage{
+		{syncRecord("1"), syncRecord("2"), syncRecord("3")},
+	}}, &out.recordingSink, time.Hour)
+	crawl.records = out
+	if err := crawl.run(context.Background()); err != nil {
+		t.Fatalf("run() returned an unexpected error: %v", err)
+	}
+	var stored []string
+	for _, call := range out.calls {
+		if len(call.Records) <= out.max {
+			for _, r := range call.Records {
+				var rec map[string]any
+				_ = json.Unmarshal(r, &rec)
+				stored = append(stored, rec["item_id"].(string))
+			}
+		}
+	}
+	last := out.calls[len(out.calls)-1]
+	if strings.Join(stored, ",") != "1,2,3" || !last.Complete {
+		t.Fatalf("stored %v, last complete %v; want every record sent in pages it accepts, then complete", stored, last.Complete)
+	}
+}
+
+func TestARecordTooLargeAloneStopsTheRun(t *testing.T) {
+	t.Parallel()
+
+	out := &tooLargeSink{max: 0}
+	crawl, _ := syncCrawl(pagesAsker{pages: [][]json.RawMessage{{syncRecord("1"), syncRecord("2")}}}, &out.recordingSink, time.Hour)
+	crawl.records = out
+	_ = crawl.run(context.Background())
+	for _, call := range out.calls {
+		if call.Complete {
+			t.Fatal("complete was sent after a record could not be stored")
+		}
 	}
 }
 

@@ -8,8 +8,8 @@ peer in its own registry. After that the two exchanges exchange signed messages.
 
 | Item | Value |
 |---|---|
-| Published at | `https://<exchangeId>/.well-known/exchange`, `jwks.json`, `schema-packs.json`, `/schemas/...` |
-| Signed | The descriptor only: Ed25519 over RFC 8785 (JCS) of every field except `signature` |
+| Published at | `https://<exchangeId>/.well-known/exchange`, `jwks.json`, `/schemas/...` |
+| Signed | The descriptor only: Ed25519 over RFC 8785 (JCS) of every field except `signature`. It lists each schema file with its SHA-256, so the schema files are covered too |
 | Key | One Ed25519 key per exchange, held in Vault; it signs the descriptor and every message |
 | Trust | `verify` proves origin only. `admit` is the approval and writes the peer into our registry |
 | Never shared | Private keys, the registry, Vault, the caller endpoint |
@@ -23,8 +23,7 @@ local stack (`exchange-a.local`).
 |---|---|---|
 | `/.well-known/exchange` | Yes | Descriptor |
 | `/.well-known/jwks.json` | No; the descriptor signature binds its key | Public signing key |
-| `/.well-known/schema-packs.json` | No; must sit on the exchange's own domain | List of item schema URLs |
-| `/schemas/<network>/<domain>/<item_type>/attributes.yaml` | No | Item JSON Schema, as served by signals |
+| `/schemas/<network>/<domain>/<item_type>/attributes.yaml` | By hash, in the descriptor's `schemas` | Item JSON Schema, as served by signals |
 | `/schemas/<network>/<domain>/<item_type>/context.jsonld` | No | JSON-LD context for the schema |
 
 ### Descriptor
@@ -39,7 +38,14 @@ local stack (`exchange-a.local`).
   "status": "Active",
   "issuedAt": "2026-12-03T10:58:18Z",
   "operatingProfile": ["BlueDots/v0.1"],
-  "schemaPacks": "https://exchange-a.local/.well-known/schema-packs.json",
+  "schemas": [
+    { "itemType": "job_posting_1.0",
+      "url": "https://exchange-a.local/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml",
+      "sha256": "3b5d…e1f0" },
+    { "itemType": "profile_1.0",
+      "url": "https://exchange-a.local/schemas/blue_dot/seeker/profile_1.0/attributes.yaml",
+      "sha256": "8c21…47aa" }
+  ],
   "services": { "discovery": "https://exchange-a.local/discover" },
   "signature": {
     "keyId": "1-1fc2a088-d73e-4787-b50f-f07ed44de1df",
@@ -60,7 +66,7 @@ local stack (`exchange-a.local`).
 | `status` | Yes | `Active`, `Suspended`, `Retired`; `admit` accepts `Active` only | `publish --status` |
 | `issuedAt` | Yes | UTC `YYYY-MM-DDTHH:MM:SSZ`; at most 300 s ahead of the reader's clock | Publish time |
 | `operatingProfile` | Yes | Non-empty list | `publish --operating-profile` |
-| `schemaPacks` | Yes | `https` URL on `networkId`'s own host | `https://<networkId>/.well-known/schema-packs.json` |
+| `schemas` | Yes | List, may be empty. Each entry: `itemType`; `url`, the `https` URL of `/schemas/<network>/<domain>/<itemType>/attributes.yaml` on `networkId`'s own host; `sha256`, lowercase hex. URLs distinct | The item schemas this exchange serves; `sha256` of the exact bytes written to `attributes.yaml` |
 | `services.discovery` | Yes | `https` URL; peers send signed messages here | Registry `baseUrl` + `/discover` |
 | `contacts` | No | Object of strings | Not set by `publish` |
 | `projectionTtl` | No | Integer ≥ 0 | `publish --projection-ttl`; unused until R1.4 |
@@ -82,16 +88,11 @@ local stack (`exchange-a.local`).
 
 `x` is the raw 32-byte public key, base64url. Duplicate `kid` values are rejected.
 
-### schema-packs.json and schema files
+### Schema files
 
-```json
-{
-  "schemaPacks": [
-    "https://exchange-a.local/schemas/blue_dot/provider/job_posting_1.0/attributes.yaml",
-    "https://exchange-a.local/schemas/blue_dot/seeker/profile_1.0/attributes.yaml"
-  ]
-}
-```
+The schema pack URLs a peer may agree to are the `url`s in the descriptor's
+`schemas`. A file whose SHA-256 differs from its `sha256` has changed since the
+descriptor was signed.
 
 `publish` reads each item schema from signals (`GET /api/v1/network/schemas`,
 `kind: domain_item_schema`). It writes the schema as `attributes.yaml` (JSON, which is
@@ -115,7 +116,7 @@ sequenceDiagram
   Note over A: register, publish
   Note over B: register, publish
   OA->>A: 1. verify / admit B
-  A->>B: 2. GET descriptor, jwks, schema-packs
+  A->>B: 2. GET descriptor, jwks
   Note over A: 3. check signature and fields
   Note over A: 4. admit: file B in A's registry
   A->>B: 5. signed discover

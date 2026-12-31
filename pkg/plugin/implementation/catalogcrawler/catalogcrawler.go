@@ -240,7 +240,7 @@ func (Provider) New(ctx context.Context, registry definition.RegistryLookup, met
 		}
 		if federationCfg.toSignalsSearch() {
 			crawl.records = sink.NewSearchPublisher(federationCfg.signalsSearchURL,
-				federationCfg.signalsSearchKey, federationCfg.timeout)
+				federationCfg.signalsSearchToken, federationCfg.timeout)
 			mapper, closeMapper, err := jsonmapper.New(ctx, &jsonmapper.Config{})
 			if err != nil {
 				close()

@@ -1,0 +1,9 @@
+# Where /exchange/v1/caller/ (the manual test path) sends discover: the front
+# door of another exchange, EXCHANGE_PEER_URL (set for the two-stack demo).
+routingRules:
+  - version: "2.0.0"
+    targetType: "url"
+    target:
+      url: "${EXCHANGE_PEER_URL}"
+    endpoints:
+      - discover

@@ -24,11 +24,6 @@ server {
         default_type application/json;
         add_header Cache-Control "no-cache";
     }
-    location = /.well-known/schema-packs.json {
-        alias /srv/pub/.well-known/schema-packs.json;
-        default_type application/json;
-        add_header Cache-Control "no-cache";
-    }
 
     # Item schemas, written by `handshake.py publish` from signals.
     location /schemas/ {
@@ -38,10 +33,22 @@ server {
         add_header Cache-Control "no-cache";
     }
 
-    # Mapping files the Operator places in deploy/exchange/mappings/<exchangeId>/.
+    # Mapping files. The ones the Operator saves in the console are written by
+    # the Adapter into the published volume, as mappings/<peer>/<file> (R2.10
+    # M4), so they are served first. The ones placed by hand in
+    # deploy/exchange/mappings/<exchangeId>/ are served when the volume has
+    # none of that name.
     location /mappings/ {
-        alias /srv/mappings/;
-        types { application/yaml yaml; }
+        root /srv/pub;
+        try_files $uri @placed_mappings;
+        types { application/yaml yaml; application/json json; }
+        default_type application/octet-stream;
+        add_header Cache-Control "no-cache";
+    }
+    location @placed_mappings {
+        rewrite ^/mappings/(.*)$ /$1 break;
+        root /srv/mappings;
+        types { application/yaml yaml; application/json json; }
         default_type application/octet-stream;
         add_header Cache-Control "no-cache";
     }
@@ -49,6 +56,66 @@ server {
     # Where another exchange sends its signed discover: the adapter's receiver.
     location = /discover {
         proxy_pass http://${ADAPTER_UPSTREAM}/exchange/v1/receiver/discover;
+        include /etc/nginx/federation/headers.inc;
+    }
+
+    # Where another exchange sends a signed confirm, an action its user takes
+    # on a record of this one: the adapter's receiver (R2.1). The answer comes
+    # back in the same call, so the read timeout is longer than a discover's.
+    location = /confirm {
+        limit_except POST { deny all; }
+        client_max_body_size 1m;
+        proxy_read_timeout 30s;
+        proxy_pass http://${ADAPTER_UPSTREAM}/exchange/v1/receiver/confirm;
+        include /etc/nginx/federation/headers.inc;
+    }
+
+    # B tells A the answer to a request A sent (R2.5): the adapter's receiver.
+    location = /on_status {
+        limit_except POST { deny all; }
+        client_max_body_size 1m;
+        proxy_read_timeout 30s;
+        proxy_pass http://${ADAPTER_UPSTREAM}/exchange/v1/receiver/on_status;
+        include /etc/nginx/federation/headers.inc;
+    }
+
+    # A sends its user's contact, after B accepted (R2.5): the adapter's receiver.
+    location = /update {
+        limit_except POST { deny all; }
+        client_max_body_size 1m;
+        proxy_read_timeout 30s;
+        proxy_pass http://${ADAPTER_UPSTREAM}/exchange/v1/receiver/update;
+        include /etc/nginx/federation/headers.inc;
+    }
+
+    # A withdraws a request B has not answered; answered by on_cancel (R2.5): the adapter's receiver.
+    location = /cancel {
+        limit_except POST { deny all; }
+        client_max_body_size 1m;
+        proxy_read_timeout 30s;
+        proxy_pass http://${ADAPTER_UPSTREAM}/exchange/v1/receiver/cancel;
+        include /etc/nginx/federation/headers.inc;
+    }
+
+    # Handshake messages from other exchanges (R2.10): a signed request, the
+    # signed answer to one this exchange sent, and a signed withdrawal. The Operator APIs are not
+    # here; they stay internal.
+    location = /exchange/v1/handshake/request {
+        limit_except POST { deny all; }
+        client_max_body_size 1m;
+        proxy_pass http://${ADAPTER_UPSTREAM}/exchange/v1/handshake/request;
+        include /etc/nginx/federation/headers.inc;
+    }
+    location = /exchange/v1/handshake/accepted {
+        limit_except POST { deny all; }
+        client_max_body_size 1m;
+        proxy_pass http://${ADAPTER_UPSTREAM}/exchange/v1/handshake/accepted;
+        include /etc/nginx/federation/headers.inc;
+    }
+    location = /exchange/v1/handshake/withdrawn {
+        limit_except POST { deny all; }
+        client_max_body_size 1m;
+        proxy_pass http://${ADAPTER_UPSTREAM}/exchange/v1/handshake/withdrawn;
         include /etc/nginx/federation/headers.inc;
     }
 

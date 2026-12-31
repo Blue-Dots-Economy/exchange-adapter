@@ -27,11 +27,13 @@ Environment:
     VAULT_ROLE_ID, VAULT_SECRET_ID   AppRole allowed to read it
     WELL_KNOWN_OUT            directory .well-known/ is written into
     SIGNALS_SEARCH_URL        signals-search base URL for the purge
-    SIGNALS_SEARCH_API_KEY    sent as x-api-key, when set
+    KEYCLOAK_TOKEN_URL        token endpoint of this exchange's Keycloak realm, for the purge
+    EXCHANGE_ADAPTER_CLIENT_ID      Keycloak client of the Adapter (default exchange-adapter)
+    EXCHANGE_ADAPTER_CLIENT_SECRET  its secret; the purge is sent with its token
     HANDSHAKE_LOG             log file (default /var/log/exchange/handshake.log)
 """
 
-import importlib, json, os, pathlib, re, sys, tempfile, urllib.error, urllib.parse, urllib.request
+import argparse, importlib, json, os, pathlib, re, sys, tempfile, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 
 # handshake.py, as the module that is running: it passes itself to extend(),
@@ -237,13 +239,33 @@ def write_log(line):
 
 # --- signals-search purge -------------------------------------------------
 
+def adapter_token(timeout=15):
+    """The Adapter's Keycloak client-credentials token: signals-search accepts
+    the purge from the Adapter's client only, never from an API key."""
+    form = urllib.parse.urlencode({
+        "grant_type": "client_credentials",
+        "client_id": os.environ.get("EXCHANGE_ADAPTER_CLIENT_ID") or "exchange-adapter",
+        "client_secret": env("EXCHANGE_ADAPTER_CLIENT_SECRET"),
+    }).encode()
+    url = env("KEYCLOAK_TOKEN_URL")
+    request = urllib.request.Request(
+        url, method="POST", data=form,
+        headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            token = json.loads(response.read() or b"{}").get("access_token")
+    except Exception as err:
+        raise h.FederationError(f"token from {url}: {err}") from err
+    if not isinstance(token, str) or not token:
+        raise h.FederationError(f"token from {url}: the answer has no access_token")
+    return token
+
+
 def purge(network_id):
     """Delete the records copied from this exchange. The registry change already
     happened, so a failure says to re-run rather than undoing it."""
     base = env("SIGNALS_SEARCH_URL").rstrip("/")
-    headers = {}
-    if os.environ.get("SIGNALS_SEARCH_API_KEY"):
-        headers["x-api-key"] = os.environ["SIGNALS_SEARCH_API_KEY"]
+    headers = {"Authorization": f"Bearer {adapter_token()}"}
     status, answer = _http_json("DELETE", f"{base}/v1/exchanges/{network_id}/records", headers=headers)
     if not 200 <= status < 300:
         raise h.FederationError(
@@ -279,11 +301,21 @@ def cmd_register(args):
             # Sunbird keeps a supplied osid only without its "1-" prefix, and only on
             # create; it prepends its own. So the key lands under kid exactly.
             "keys": [{"osid": kid.removeprefix("1-"), "alg": "ed25519", "key": public,
-                      "status": "active", "validFrom": now_utc()}],
+                      "status": "active", "validFrom": now_utc()},
+                     *([{"alg": "x25519", "key": keyset["encrPublicKey"],
+                         "status": "active", "validFrom": now_utc()}]
+                       if keyset.get("encrPublicKey") else [])],
         })
         print(f"registered {network_id}")
     else:
         print(f"{network_id} is already registered")
+        if [k.get("key") for k in h.signing_keys(held.get("keys"))] != [public]:
+            # The key store was reset (a new keyset) while the registry kept the
+            # old entry: other exchanges hold the old key, so nothing would verify.
+            raise h.FederationError(
+                f"the registry holds a different signing key for {network_id} than the key "
+                f"store does (the key store was reset). Start this exchange afresh: drop the "
+                f"registry database and start again, then connect to other exchanges again")
     h.stored_as_written(registry, network_id, kid, public)
     print(f"  signing key id {kid}")
 
@@ -297,8 +329,8 @@ def cmd_register(args):
 
 
 def sync_schema_rows(registry, network_id, served):
-    """Make the registry's SchemaRegistry rows -- what publish advertises in
-    schema-packs.json -- the served item schemas: add the missing ones, set
+    """Make the registry's SchemaRegistry rows -- what publish lists in the
+    descriptor's schemas -- the served item schemas: add the missing ones, set
     served ones active again, set the others inactive (R1.9 R9-2). Only rows of
     Blue Dots item schemas (capabilityCode bluedots:...) are touched."""
     wanted = {row["capabilityCode"]: row for row in (schema_row(network_id, s) for s in served)}
@@ -346,7 +378,8 @@ def cmd_publish(args):
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w") as f:
-            json.dump({"signingPrivate": keyset["signingPrivateKey"]}, f)
+            json.dump({"signingPrivate": keyset["signingPrivateKey"],
+                       "encPublic": keyset.get("encrPublicKey", "")}, f)
         args.keys = path
         return h.cmd_publish(args)
     finally:
@@ -437,6 +470,40 @@ def check_source_packs(args, entries):
             raise h.FederationError(
                 f"{pack}: {target[0]}/{target[1]} is age-gated here, and {args.network_id} does not "
                 f"state that it age-gates {scope[0]}/{scope[1]} (ageGatedDomains in its descriptor)")
+
+
+def published_kids(out):
+    """The key ids in our published jwks.json, or none when it is missing."""
+    path = pathlib.Path(out) / ".well-known" / "jwks.json"
+    if not path.is_file():
+        return []
+    return [k.get("kid") for k in json.loads(path.read_text()).get("keys", [])]
+
+
+def cmd_init(args):
+    """First start (R2.6): register this exchange, then publish it once. Run by
+    the deployment's init container on every start; once a descriptor is
+    published with the key in the key store it does nothing more, so a restart
+    never raises the revision. A descriptor with another key (the key store was
+    reset) is published again.
+    Publishing again (a new schema, another projection TTL) is done from the
+    aggregator console."""
+    cmd_register(args)
+    out = env("WELL_KNOWN_OUT")
+    descriptor = pathlib.Path(out) / ".well-known" / pathlib.PurePosixPath(h.WELL_KNOWN_DESCRIPTOR).name
+    held = h.last_published_revision(descriptor)
+    if held > 0:
+        if vault_keyset(exchange_id())["uniqueKeyID"] in published_kids(out):
+            print(f"{exchange_id()} is already published at revision {held}; nothing to do")
+            return None
+        # The key store was reset since: the documents name a key nobody holds.
+        print(f"{exchange_id()}: the published documents carry another signing key; publishing again")
+    ttl = os.environ.get("EXCHANGE_PROJECTION_TTL", "7200").strip()
+    return cmd_publish(argparse.Namespace(
+        network_id=None, registry_url=None, registry_timeout=30, out=out, revision=None, keys=None,
+        operator=os.environ.get("EXCHANGE_OPERATOR", ""),
+        operating_profile=os.environ.get("HANDSHAKE_OPERATING_PROFILE", "OAN/v0.1,Beckn/v2"),
+        status="Active", projection_ttl=int(ttl) if ttl else None))
 
 
 def cmd_admit(args):
@@ -531,6 +598,9 @@ def extend(commands, module=None):
 
     register = commands.add_parser("register", help="create our own entry from the Vault keyset")
     register.set_defaults(run=logged("register", cmd_register))
+
+    init = commands.add_parser("init", help="first start: register, then publish once (init container)")
+    init.set_defaults(run=logged("init", cmd_init))
 
     remove = commands.add_parser("remove", help="delete a peer's entry and purge its records")
     remove.add_argument("--network-id", required=True, help="the peer, by its domain")

@@ -1,0 +1,4 @@
+# One exchange (the default): adds nothing. The stack's compose includes
+# docker-compose.yml with docker-compose.${EXCHANGE_TOPOLOGY:-solo}.yml; the
+# two-stack demo sets EXCHANGE_TOPOLOGY=peer for docker-compose.peer.yml.
+services: {}

@@ -60,9 +60,7 @@ class Maps(th.Base):
         o.fetcher_from = lambda _args: fetcher
         self.publish(revision=1)
         self.ours_dir = self.dir / "own"
-        (self.ours_dir / ".well-known").mkdir(parents=True)
-        (self.ours_dir / ".well-known" / "schema-packs.json").write_text(
-            o.json.dumps({"schemaPacks": [OUR_JOB]}))
+        th.write_own_descriptor(self.ours_dir, OWN, [OUR_JOB])
 
     def admit(self, *maps, direction="source", packs="all"):
         return bluedots.cmd_admit(SimpleNamespace(
@@ -265,7 +263,7 @@ class SchemaRows(unittest.TestCase):
 
     def test_pack_scope(self):
         self.assertEqual(bluedots.pack_scope(OUR_JOB), ("blue_dot", "provider", "job_posting_1.0"))
-        self.assertIsNone(bluedots.pack_scope(th.PEER_PACK))
+        self.assertIsNone(bluedots.pack_scope("https://openagrinet.github.io/network-specs/schema/MandiPrice/v0.1"))
 
 
 class Purge(unittest.TestCase):
@@ -273,8 +271,9 @@ class Purge(unittest.TestCase):
     run again on its own after remove or suspend changed the registry."""
 
     def purge_with(self, status, answer):
-        env = {"SIGNALS_SEARCH_URL": "http://search", "SIGNALS_SEARCH_API_KEY": "k"}
+        env = {"SIGNALS_SEARCH_URL": "http://search"}
         with unittest.mock.patch.dict(bluedots.os.environ, env), \
+                unittest.mock.patch.object(bluedots, "adapter_token", return_value="tok"), \
                 unittest.mock.patch.object(bluedots, "_http_json", return_value=(status, answer)) as call:
             bluedots.purge("exchange-b.local")
         return call
@@ -282,6 +281,29 @@ class Purge(unittest.TestCase):
     def test_a_purge_signals_search_answered(self):
         call = self.purge_with(200, {"deleted": 3})
         self.assertEqual(call.call_args.args[:2], ("DELETE", "http://search/v1/exchanges/exchange-b.local/records"))
+
+    def test_a_purge_carries_the_adapter_token_and_no_api_key(self):
+        headers = self.purge_with(200, {"deleted": 0}).call_args.kwargs["headers"]
+        self.assertEqual(headers, {"Authorization": "Bearer tok"})
+
+    def test_the_token_is_a_client_credentials_grant_of_the_adapter_client(self):
+        env = {"KEYCLOAK_TOKEN_URL": "http://kc/token", "EXCHANGE_ADAPTER_CLIENT_SECRET": "s"}
+        answer = unittest.mock.MagicMock()
+        answer.__enter__.return_value.read.return_value = b'{"access_token": "abc"}'
+        with unittest.mock.patch.dict(bluedots.os.environ, env), \
+                unittest.mock.patch.object(bluedots.urllib.request, "urlopen", return_value=answer) as opened:
+            self.assertEqual(bluedots.adapter_token(), "abc")
+        sent = opened.call_args.args[0]
+        self.assertEqual(sent.full_url, "http://kc/token")
+        self.assertEqual(
+            bluedots.urllib.parse.parse_qs(sent.data.decode()),
+            {"grant_type": ["client_credentials"], "client_id": ["exchange-adapter"], "client_secret": ["s"]})
+
+    def test_no_secret_no_purge(self):
+        with unittest.mock.patch.dict(bluedots.os.environ, {"KEYCLOAK_TOKEN_URL": "http://kc/token"}, clear=False):
+            bluedots.os.environ.pop("EXCHANGE_ADAPTER_CLIENT_SECRET", None)
+            with self.assertRaisesRegex(bluedots.h.FederationError, "EXCHANGE_ADAPTER_CLIENT_SECRET is not set"):
+                bluedots.adapter_token()
 
     def test_an_answer_that_is_not_signals_search_fails(self):
         for answer in (None, {}, {"status": "ok"}):
@@ -337,3 +359,113 @@ class Http(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Init(unittest.TestCase):
+    """init: register, then publish only when nothing is published yet (R2.6)."""
+
+    def setUp(self):
+        self.out = pathlib.Path(tempfile.mkdtemp())
+        self.calls = []
+        for name in ("cmd_register", "cmd_publish"):
+            real = getattr(bluedots, name)
+            self.addCleanup(setattr, bluedots, name, real)
+        bluedots.cmd_register = lambda _a: self.calls.append("register")
+        bluedots.cmd_publish = lambda a: self.calls.append(("publish", a.projection_ttl, a.revision))
+        patcher = unittest.mock.patch.dict(o.os.environ, {"EXCHANGE_ID": OWN, "WELL_KNOWN_OUT": str(self.out)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_first_start_registers_and_publishes(self):
+        bluedots.cmd_init(argparse.Namespace())
+        self.assertEqual(self.calls, ["register", ("publish", 7200, None)])
+
+    def _published(self, kid):
+        well_known = self.out / ".well-known"
+        well_known.mkdir(parents=True)
+        (well_known / pathlib.PurePosixPath(o.WELL_KNOWN_DESCRIPTOR).name).write_text('{"revision": 3}')
+        (well_known / "jwks.json").write_text('{"keys": [{"kid": "%s"}]}' % kid)
+        real = o.last_published_revision
+        self.addCleanup(setattr, o, "last_published_revision", real)
+        o.last_published_revision = lambda _p: 3
+        self.addCleanup(setattr, bluedots, "vault_keyset", bluedots.vault_keyset)
+        bluedots.vault_keyset = lambda _id: {"uniqueKeyID": "1-current"}
+
+    def test_a_restart_does_not_publish_again(self):
+        self._published("1-current")
+        bluedots.cmd_init(argparse.Namespace())
+        self.assertEqual(self.calls, ["register"])
+
+    def test_documents_with_another_key_are_published_again(self):
+        self._published("1-old")
+        bluedots.cmd_init(argparse.Namespace())
+        self.assertEqual(self.calls, ["register", ("publish", 7200, None)])
+
+    def test_the_projection_ttl_comes_from_the_setting(self):
+        with unittest.mock.patch.dict(o.os.environ, {"EXCHANGE_PROJECTION_TTL": "3600"}):
+            bluedots.cmd_init(argparse.Namespace())
+        self.assertEqual(self.calls[-1], ("publish", 3600, None))
+
+
+class Register(unittest.TestCase):
+    """register files its keys as the Participant schema allows: no use field."""
+
+    def test_the_encryption_key_is_filed_by_alg_without_use(self):
+        created = []
+
+        class Registry:
+            def __init__(self, *_a):
+                pass
+
+            def participant(self, _id):
+                return None
+
+            def create(self, record):
+                created.append(record)
+
+            def _search(self, *_a):
+                return [{}]
+
+        for name, value in (("Registry", Registry), ("stored_as_written", lambda *_a: None)):
+            self.addCleanup(setattr, o, name, getattr(o, name))
+            setattr(o, name, value)
+        for name, value in (("vault_keyset", lambda _id: {"uniqueKeyID": "1-k", "signingPublicKey": "sig",
+                                                            "encrPublicKey": "enc"}),
+                            ("signals_schemas", lambda: [])):
+            self.addCleanup(setattr, bluedots, name, getattr(bluedots, name))
+            setattr(bluedots, name, value)
+        with unittest.mock.patch.dict(o.os.environ, {"EXCHANGE_ID": OWN, "REGISTRY_URL": "http://registry"}):
+            bluedots.cmd_register(argparse.Namespace())
+        keys = created[0]["keys"]
+        self.assertEqual([k["alg"] for k in keys], ["ed25519", "x25519"])
+        self.assertFalse([k for k in keys if "use" in k])
+
+    def _register_with_held(self, held_key):
+        class Registry:
+            def __init__(self, *_a):
+                pass
+
+            def participant(self, _id):
+                return {"participantId": OWN, "keys": [{"osid": "k", "alg": "ed25519", "key": held_key}]}
+
+            def _search(self, *_a):
+                return [{}]
+
+        for name, value in (("Registry", Registry), ("stored_as_written", lambda *_a: None)):
+            self.addCleanup(setattr, o, name, getattr(o, name))
+            setattr(o, name, value)
+        for name, value in (("vault_keyset", lambda _id: {"uniqueKeyID": "1-k", "signingPublicKey": "sig"}),
+                            ("signals_schemas", lambda: [])):
+            self.addCleanup(setattr, bluedots, name, getattr(bluedots, name))
+            setattr(bluedots, name, value)
+        with unittest.mock.patch.dict(o.os.environ, {"EXCHANGE_ID": OWN, "REGISTRY_URL": "http://registry"}):
+            return bluedots.cmd_register(argparse.Namespace())
+
+    def test_a_registered_entry_with_the_same_key_is_kept(self):
+        self.assertEqual(self._register_with_held("sig"), 0)
+
+    def test_a_registered_entry_with_another_key_says_the_key_store_was_reset(self):
+        with self.assertRaises(o.FederationError) as caught:
+            self._register_with_held("old-sig")
+        self.assertIn("key store was reset", str(caught.exception))
+

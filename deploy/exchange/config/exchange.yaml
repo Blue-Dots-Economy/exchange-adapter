@@ -1,0 +1,239 @@
+# Exchange Adapter config for one local exchange. A template: the exchange-config
+# step in docker-compose.yml fills in the EXCHANGE_* values from the stack's
+# environment and writes the result where the Adapter reads it. Only those
+# names are replaced; everything else is passed through as written.
+appName: "bluedots-exchange-adapter"
+serviceName: "bluedots-exchange-adapter"
+log:
+  level: info
+  destinations:
+    - type: stdout
+  contextKeys:
+    - transaction_id
+    - message_id
+    - subscriber_id
+    - module_id
+http:
+  port: 8081
+  timeout:
+    read: 30
+    write: 30
+    idle: 30
+pluginManager:
+  root: /app/plugins
+  becknConstants:
+    disableRemoteRefresh: true
+plugins:
+  otelsetup:
+    id: otelsetup
+    config:
+      serviceName: "bluedots-exchange-adapter"
+      metricNamePrefix: "exchange"
+  # Shared with the modules below through the anchors.
+  registry: &registry
+    id: sunbirdRegistry
+    config:
+      url: http://exchange-registry:8081/api/v1
+      cacheTTL: 5s
+  keyManager: &keyManager
+    id: keymanager
+    config:
+      vaultAddr: http://exchange-vault:8200
+      kvVersion: v2
+      vaultPath: secret/data/keys
+  # Sync job (R1.4): copies each admitted source exchange's records into this
+  # exchange's signals-search. Signs with the keyset in Vault.
+  crawler:
+    id: crawler
+    config:
+      participantId: ${EXCHANGE_ID}
+      federationEnabled: "true"
+      signingKeyFrom: keyManager
+      federationSink: signalsSearch
+      signalsSearchUrl: ${EXCHANGE_SIGNALS_SEARCH_URL}
+      federationRefreshSeconds: "5"
+      catalogIntervalSeconds: "5"
+      federationPageSize: "100"
+      # The Adapter's token for signals-search and signals-dpg (R2.1-R2.3): a
+      # Keycloak client-credentials grant for client exchange-adapter, the
+      # secret in the environment variable named. Shared by every step below.
+      <<: &serviceToken
+        tokenUrl: ${EXCHANGE_KEYCLOAK_TOKEN_URL}
+        clientId: exchange-adapter
+        clientSecretEnv: EXCHANGE_ADAPTER_CLIENT_SECRET
+modules:
+  # Accepts signed calls from other exchanges.
+  - name: exchangeReceiver
+    path: /exchange/v1/receiver/
+    handler:
+      type: std
+      role: bpp
+      subscriberId: ${EXCHANGE_ID}
+      plugins:
+        registry: *registry
+        keyManager: *keyManager
+        cache: &cache
+          id: cache
+          config:
+            addr: ${EXCHANGE_REDIS_ADDR}
+        signValidator: &signValidator
+          id: signvalidator
+          config:
+            clockSkewToleranceSeconds: "5"
+        signer: &signer
+          id: signer
+        steps:
+          # Answers a sync discover from this exchange's signals-search (R1.4).
+          - id: exchangeSync
+            config:
+              signalsSearchUrl: ${EXCHANGE_SIGNALS_SEARCH_URL}
+              <<: *serviceToken
+          # Performs a confirm, an action another exchange's user takes on a
+          # record of this one, on signals-dpg (R2.1). redisAddr is where the
+          # lock on (sender, transaction) is taken.
+          - id: exchangeAction
+            config:
+              signalsDpgUrl: http://signals-api:2742
+              redisAddr: ${EXCHANGE_REDIS_ADDR}
+              # This Adapter's own address: where the contact of the acting user
+              # is handed over to be sent to the other exchange (R2.5).
+              adapterUrl: http://127.0.0.1:8081
+              <<: *serviceToken
+        middleware:
+          - id: reqpreprocessor
+            config:
+              contextKeys: transaction_id,message_id
+              role: bpp
+      steps:
+        - validateSign
+        # Decrypts message.action (C120); before every step that reads it.
+        - openAction
+        - checkCrossNetworkRequester
+        - exchangeSync
+        - exchangeAction
+        # Encrypts the answer's message.action to the sender; before signAck.
+        - sealAction
+        - signAck
+  # Signs and sends a call to another exchange. Internal only.
+  - name: exchangeCaller
+    path: /exchange/v1/caller/
+    handler:
+      type: std
+      role: bap
+      subscriberId: ${EXCHANGE_ID}
+      plugins:
+        registry: *registry
+        keyManager: *keyManager
+        cache: *cache
+        signValidator: *signValidator
+        signer: *signer
+        router:
+          id: router
+          config:
+            routingConfig: /app/config/routing/caller.yaml
+        middleware:
+          - id: reqpreprocessor
+            config:
+              contextKeys: transaction_id,message_id
+              role: bap
+      steps:
+        - addRoute
+        - sign
+        - validateAckSign
+  # Action entry (R2.2): the web app's perform calls, passed to signals-dpg with
+  # the Adapter's token; an action on a copy of another exchange's record is
+  # confirmed with that exchange. The API host's ingress sends these two paths
+  # here. One module per path.
+  - name: actionEntry
+    path: /api/v1/action/perform
+    handler:
+      type: actionEntry
+      subscriberId: ${EXCHANGE_ID}
+      plugins: &actionEntryPlugins
+        registry: *registry
+        keyManager: *keyManager
+        cache: *cache
+        signValidator: *signValidator
+      settings: &actionEntrySettings
+        signalsDpgUrl: http://signals-api:2742
+        confirmTimeout: 10s
+        # The retry queue (R25-7).
+        redisAddr: ${EXCHANGE_REDIS_ADDR}
+        <<: *serviceToken
+  - name: actionEntryBulk
+    path: /api/v1/action/perform/bulk
+    handler:
+      type: actionEntry
+      subscriberId: ${EXCHANGE_ID}
+      plugins: *actionEntryPlugins
+      settings: *actionEntrySettings
+  # update-status (R2.5): the owner's response on a request from another
+  # exchange, and a user's cancel of a copy; same entry, same settings.
+  - name: actionEntryStatus
+    path: /api/v1/action/update-status
+    handler:
+      type: actionEntry
+      subscriberId: ${EXCHANGE_ID}
+      plugins: *actionEntryPlugins
+      settings: *actionEntrySettings
+  # Internal, loopback only, on no front door: the receiver hands over the
+  # acting user's contact here, to be sent to the other exchange (R2.5).
+  - name: actionEntryInternal
+    path: /exchange/v1/internal/update
+    handler:
+      type: actionEntry
+      subscriberId: ${EXCHANGE_ID}
+      plugins: *actionEntryPlugins
+      settings: *actionEntrySettings
+  # Internal: run a sync now (POST /crawl/sync {"exchangeId": "…"}). Not on the
+  # front door, so other exchanges cannot reach it.
+  - name: crawl
+    path: /crawl/
+    handler:
+      type: catalogCrawl
+  # Operator APIs (R2.10): connect, approve, suspend, resume, remove. Internal
+  # only, not on the front door. Callers present a Keycloak client-credentials
+  # token from a client in clientIds (default aggregator-dpg, the aggregator
+  # API); x-exchange-actor names the person. issuer is the realm as the caller
+  # reaches it, jwksUrl as this container does.
+  - name: operatorApi
+    path: /exchange/v1/operator/
+    handler:
+      type: operatorApi
+      subscriberId: ${EXCHANGE_ID}
+      registryUrl: http://exchange-registry:8081
+      plugins: &handshakePlugins
+        registry: *registry
+        keyManager: *keyManager
+        cache: *cache
+      settings:
+        issuer: ${EXCHANGE_OPERATOR_ISSUER}
+        jwksUrl: ${EXCHANGE_OPERATOR_JWKS_URL}
+        signalsApiUrl: http://signals-api:2742
+        signalsSearchUrl: ${EXCHANGE_SIGNALS_SEARCH_URL}
+        # The purge's token (tokenClientId, apart from clientIds: the clients
+        # allowed to call the Operator APIs).
+        tokenUrl: ${EXCHANGE_KEYCLOAK_TOKEN_URL}
+        tokenClientId: exchange-adapter
+        clientSecretEnv: EXCHANGE_ADAPTER_CLIENT_SECRET
+        # This exchange's own entry and published documents (Publish, D20-D22).
+        publishDir: /srv/pub
+        descriptorPath: /.well-known/exchange
+        name: ${EXCHANGE_NAME}
+        operatingProfile: BlueDots/v0.1
+  # Handshake messages from other exchanges, through the front door. Each is
+  # checked against the signature of the exchange that sent it.
+  - name: handshake
+    path: /exchange/v1/handshake/
+    handler:
+      type: handshake
+      subscriberId: ${EXCHANGE_ID}
+      registryUrl: http://exchange-registry:8081
+      plugins: *handshakePlugins
+      settings:
+        signalsApiUrl: http://signals-api:2742
+        signalsSearchUrl: ${EXCHANGE_SIGNALS_SEARCH_URL}
+        # The purge's token.
+        tokenUrl: ${EXCHANGE_KEYCLOAK_TOKEN_URL}
+        tokenClientId: exchange-adapter
+        clientSecretEnv: EXCHANGE_ADAPTER_CLIENT_SECRET
